@@ -1,6 +1,6 @@
-# Claude Agent (Experimental)
+# Claude Agent (Hybrid / Experimental)
 
-**Feasibility study only.** Freehand does not register `claude-agent`. There is no login, model picker, default,
+**Unregistered experiment.** Freehand does not register `claude-agent`. There is no login, model picker, default,
 CLI check, web, desktop or ACP connection for it. To use Claude with Freehand's editable transcript today, select
 the existing `anthropic` provider. Installing the Agent SDK does not change routing or billing.
 
@@ -8,7 +8,79 @@ The Python SDK can carry a tool request and its result. Claude Code still owns t
 permission checks, tool scheduling and continuation. Freehand cannot safely substitute its own loop using the
 public interfaces reviewed in [SDK 0.2.199][release].
 
-## Who owns the next request?
+## Hybrid session experiment
+
+The hybrid design accepts Claude Code as the authority for continuation. It does not depend on importing
+Freehand history. The caller submits one new prompt per turn to a long-lived Python SDK client. Claude Code
+schedules calls and decides when to continue. Only its final result closes the turn. The experiment never
+invokes Freehand's normal model loop alongside the Claude runtime.
+
+- [The bridge](../src/freehand/claude_bridge.py) starts an SDK client with a new UUID or an explicit resume
+  ID. It requests Freehand's prompt, disables optional tool discovery and checks the connected MCP inventory.
+  It exposes model choices from initialization, streams SDK events to an observer and records reported usage
+  and cost by turn. These observations are not an entitlement check or a bill.
+- [The host](../src/freehand/runtime/claude.py) holds the Freehand session lock and stores the native UUID,
+  Freehand session ID, directory, model, configuration and instruction fingerprints, last completed turn,
+  tool IDs and pending state under `claude_agent` in session metadata. The visible Chat-shaped transcript is
+  a local record. No part of it is resubmitted as an artificial user prompt.
+- The host saves an execution record before bash. Only a matching assistant call, pre-tool hook, permission
+  callback and MCP request can dispatch the command. The first implementation accepts one outstanding call.
+  Changed arguments, overlapping requests and reused IDs stop the experiment. No approval callback is
+  installed by default. Only the test harness approves the specific calculator commands.
+- Freehand validates the arguments and runs its existing `tool_bash` with `pre_bash_hook`. The bridge sends
+  the returned text and a success or error flag to MCP. Interrupting stops the host and calls the SDK's
+  `interrupt()`. A pending or partially completed turn blocks reopening even if the command may have finished.
+  Inspect the working directory before starting a new session. There is no crash-time exactly-once guarantee.
+- Resume compares the local transcript, configuration and a fingerprint of messages read via the SDK's public
+  `get_session_messages()`. A mismatch stops the session. Restore the original history or start a new conversation.
+  Automatic fork, cross-provider migration and reconciling divergent histories are unsupported. The driver
+  does not alter native session files or reasoning blocks.
+
+The Python SDK runs in the test host and starts the official CLI as a subprocess. There is no production
+Freehand bridge process or connection. The test reconnects by tearing down the client and CLI, then constructing
+a new Freehand agent and SDK client against the saved session. The calculator commands are scripted, and their
+outputs come from actual files and processes in a temporary project.
+
+### Running the hybrid checks
+
+Use a POSIX host with Python 3.12 and uv. The SDK is optional and pinned for these commands. No Claude login
+or API key is needed. The native checks require an unmodified Claude Code executable and an environment that
+permits local TCP listeners. Use an isolated test machine with external network access disabled after installing
+dependencies. Do not run these tests in a managed environment that prohibits custom gateways or external shells.
+
+```bash
+uv sync --extra dev
+uv run --with claude-agent-sdk==0.2.199 pytest -q tests/test_claude_agent_integration.py
+FREEHAND_TEST_CLAUDE_CLI="$(command -v claude)" \
+  uv run --with claude-agent-sdk==0.2.199 pytest -q tests/test_claude_agent_integration.py
+```
+
+The [scripted peer](../tests/fake_claude_hybrid.py) exercises the actual Python SDK's stdio, hook, permission
+and MCP exchanges. It simulates native session history for the public history reader. The four prompts build
+addition and subtraction, extend the calculator, expose and fix integer division, then add zero-divisor handling
+after restart. The interruption case cancels while Freehand is waiting to start the command and checks for
+replay on reopen. These cases do not exercise Claude Code inference.
+
+With the explicit CLI path, the native test initializes the actual runtime and checks model and MCP discovery.
+The other native cases use a [loopback service](../tests/claude_gateway.py) through Anthropic's documented
+[gateway configuration][gateway]. They set an isolated home, generate a throwaway key and clear inherited
+credentials. The mock handles only public Messages and token-counting requests and does not forward traffic.
+It checks the synthetic key without retaining headers. The test expects nine inference requests, five commands,
+the actual prompt, one tool, results paired by ID, and all prior prompts after resume. It separately interrupts
+a partial response and a pending tool. Unexpected extra requests or different inventories fail the test.
+
+**Evidence so far.** SDK 0.2.199 and Claude Code 2.1.346 completed native initialization. The runtime advertised
+five model choices and the internal MCP server exposed only bash. The four-turn scenario passed with the scripted
+peer. The native inference cases could not bind a loopback socket in the development sandbox. Native request counts,
+continuation, resume and interruption remain unverified. A socket permission error is a test failure.
+
+The test driver accepts only loopback configuration and checks the runtime's API-key source, default permission
+mode and sandbox status. These checks do not prove that managed controls apply to Freehand's external shell.
+No production shell authorization, real-account login, subscription route or billing fallback is enabled.
+
+## Original feasibility study
+
+### Who owns the next request?
 
 | Interface | History sent next | Tool execution | Loop |
 | --- | --- | --- | --- |
@@ -106,9 +178,9 @@ entitlement or quota. No live catalog, account check, reasoning display, refusal
 The model string in the fixture is synthetic. Python can suppress session writes with
 `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`, which also rules out later disk resume.
 
-Revisit registration when there is a supported way to preserve exact history and enforce external tool policies.
-First test the unmodified runtime against an isolated loopback fake service. Count requests and inspect the
-actual prompt, tool inventory, parallel calls, edited history and post-interrupt resume before any live test.
+The hybrid experiment relaxes the original exact-import requirement. Registration still requires the native
+calculator and interruption tests to pass, and an enforceable policy for external tool execution. Keep unsupported
+history transitions disabled.
 Any live check requires explicit authorization and a supported API key.
 
 [release]: https://github.com/anthropics/claude-agent-sdk-python/releases/tag/v0.2.199
@@ -126,3 +198,4 @@ Any live check requires explicit authorization and a supported API key.
 [opencode]: https://github.com/anomalyco/opencode/pull/58782
 [design]: https://github.com/Tarquinen/opencode/blob/claude-agent-provider/specs/v2/claude-agent-provider.md
 [issue]: https://github.com/microsoft/FreeHand/issues/349
+[gateway]: https://code.claude.com/docs/en/llm-gateway
