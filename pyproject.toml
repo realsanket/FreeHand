@@ -53,7 +53,7 @@ claude-agent = ["claude-agent-sdk"]
 
 [tool.uv.sources.claude-agent-sdk]
 git = "https://github.com/realsanket/claude-agent-sdk-python"
-rev = "59ab04aa4241bf3fb90793dbee37a0ae506d7e52"
+rev = "e4683af4f8f13adeb815a0e0576d4ff8f099b59e"
 
 [tool.setuptools.dynamic]
 version = { attr = "freehand.__version__" }
