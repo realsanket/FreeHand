@@ -30,6 +30,21 @@ INSTALL = ("The claude_agent setting needs the Claude Agent SDK that has single_
 RESULTS_LAST = ("Claude Code adds a line of its own after tool results that no text follows, and the transcript "
                 "would not hold it. Keep status_line on while claude_agent is set.")
 NO_SIGN_IN = "Claude Code is given an Anthropic API key and nothing else: no Claude sign-in is read or offered."
+# claude_agent "sign_in": Claude Code answers with the sign-in it holds itself, and Freehand gives it no key. Anthropic
+# lets an application route requests through a Claude subscription only with its approval, so this stays off unless
+# the person turns it on for themselves on their own machine. docs/claude-agent.md has the terms it rests on.
+SIGN_IN = "sign_in"
+SIGN_IN_SWITCH = "FREEHAND_CLAUDE_SIGN_IN"
+SIGN_IN_OFF = ("Claude Code's own sign-in is not a route Freehand offers: Anthropic's terms let an application send "
+               "requests under a Claude subscription only with Anthropic's approval. Nothing was sent, and no API key "
+               "is used in its place. docs/claude-agent.md says what this is and when it may be used.")
+SIGN_IN_ADDRESS = ("With Claude Code's own sign-in, requests go to Anthropic's own address and nowhere else: a sign-in "
+                   "is never sent to another address. Unset api_base, or use an API key.")
+SIGN_IN_REFUSED = ("Anthropic did not accept Claude Code's sign-in (HTTP 401): {detail} Sign in again with "
+                   "`claude auth login`. No API key is used in its place.")
+EXTRA_USAGE = ("Claude Code reports that this reply was billed as extra usage on the Claude account, beyond the "
+               "plan's limit.")
+UNKNOWN_ROUTE = 'claude_agent is true (an Anthropic API key) or "sign_in"; {value!r} is neither, so nothing was sent.'
 # What would choose Claude Code's sign-in, endpoint or settings for it. Freehand names those itself, for each request.
 THEIRS = ("ANTHROPIC_", "CLAUDE_", "AWS_BEARER_TOKEN_BEDROCK")
 
@@ -201,23 +216,39 @@ class ClaudeTurn(providers.Anthropic):
                 "max_tokens": params["max_tokens"], "thinking": params.get("thinking"),
                 "effort": (params.get("output_config") or {}).get("effort"), "workdir": cfg.get("workdir")}
 
-    def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
-        body = self.body(agent)
+    def connection(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
+        """Who signs the request and where it goes. One route or the other, by the setting alone: a route that cannot
+        be used is an error, never a reason to take the other one."""
+        route = agent.cfg.get("claude_agent")
+        base = str(agent.cfg.get("api_base") or self.api_base).rstrip("/")
+        if route == SIGN_IN:
+            if os.environ.get(SIGN_IN_SWITCH) != "1":
+                raise providers.HTTPStatusError(400, SIGN_IN_OFF)
+            if base != self.api_base:
+                raise providers.HTTPStatusError(400, SIGN_IN_ADDRESS)
+            # No key and no address. The directory is the person's own Claude Code's, where its sign-in is: only the
+            # name their shell gives it is passed on, and Claude Code finds the rest itself.
+            return {"sign_in": True, "claude_config_dir": os.environ.get("CLAUDE_CONFIG_DIR") or None}
+        if route is not True:
+            raise providers.HTTPStatusError(400, UNKNOWN_ROUTE.format(value=route))
         if not token or kind != "api_key":
             # Freehand's own words about where a key comes from follow this in what the person reads.
             env = providers.key_env(agent.cfg, self)
             message = (f"No key was found in {env}. " if env else "") + NO_SIGN_IN
             raise providers.HTTPStatusError(401, json.dumps({"error": {"type": "authentication_error",
                                                                        "message": message}}))
+        return {"key": token, "api_base": None if base == self.api_base else base, "config_dir": config_dir()}
+
+    def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
+        body = self.body(agent)
+        # Beside the request, never in it: the request is what the call trace keeps.
+        connection = self.connection(agent, token, kind)
         agent.sending(body, "messages")
         agent._last_transport = "claude-agent-sdk"
         agent._last_wire = None                    # a prompt-cache keep-alive would be a request beside the runtime
         if self.bridge is None:
             self.bridge = Bridge()
         agent._resp = self.bridge
-        base = str(agent.cfg.get("api_base") or self.api_base).rstrip("/")
-        # Beside the request, never in it: the request is what the call trace keeps.
-        connection = {"key": token, "api_base": None if base == self.api_base else base, "config_dir": config_dir()}
 
         def notify(message: dict[str, Any]) -> None:
             if message.get("event"):
@@ -228,12 +259,18 @@ class ClaudeTurn(providers.Anthropic):
                                        notify=notify, check=agent._check_cancel)
         except ClaudeTurnError as exc:
             agent._check_cancel()
+            if exc.status == 401 and connection.get("sign_in"):
+                # Freehand's words for a 401 are about an API key, and there is none on this route.
+                raise providers.HTTPStatusError(400, SIGN_IN_REFUSED.format(detail=str(exc))) from None
             if exc.status:
                 # Freehand's own rules decide what is tried again: Claude Code is told to retry nothing.
                 raise providers.HTTPStatusError(exc.status, str(exc)) from None
             raise providers.StreamInterrupted(str(exc)) from None
         finally:
             agent._resp = None
+        plan = data.get("plan") or {}
+        if plan.get("isUsingOverage") or plan.get("overageInUse") or plan.get("rateLimitType") == "overage":
+            agent.log(EXTRA_USAGE)      # the account's own setting, and not Freehand's to stop: but never unsaid
         stop = data.get("stop_reason")
         details = {"reason": stop}
         return {"output": data.get("content") or [], "model": data.get("model"), "stop_reason": stop,

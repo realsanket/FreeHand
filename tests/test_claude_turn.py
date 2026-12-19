@@ -424,6 +424,278 @@ def test_adapter_discards_what_is_not_one_reply_to_this_conversation(isolated, o
     assert failure.value.status == status
 
 
+# ---- claude_agent "sign_in": Claude Code's own sign-in, off unless the person turns it on ----------------------- #
+
+def signing_in(tmp_path, monkeypatch, switch="1", **config):
+    """A session set to Claude Code's own sign-in, at Anthropic's own address, with or without the person's switch."""
+    if switch is not None:
+        monkeypatch.setenv(claude_turn.SIGN_IN_SWITCH, switch)
+    agent, _ = new_agent(tmp_path, **{"claude_agent": "sign_in", **config})
+    agent.cfg["api_base"] = config.get("api_base")
+    agent.items.append(agent.provider.user([{"type": "input_text", "text": "hi"}]))
+    return agent
+
+
+@pytest.mark.parametrize("switch", [None, "", "0", "true", "yes"])
+def test_the_sign_in_route_is_off_until_the_person_turns_it_on(isolated, tmp_path, monkeypatch, switch):
+    agent = signing_in(tmp_path, monkeypatch, switch)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("a process was started"))
+    # With a key at hand or without: a route that is off is an error, never a reason to use the key.
+    for token, kind in ((os.environ["ANTHROPIC_API_KEY"], "api_key"), (None, "none")):
+        with pytest.raises(providers.HTTPStatusError) as failure:
+            agent.provider.send(agent, token, kind)
+        assert failure.value.status == 400 and failure.value.body == claude_turn.SIGN_IN_OFF
+        assert "no API key is used in its place" in failure.value.body
+    assert via(agent).bridge is None and DEFAULT_CONFIG["claude_agent"] is False
+
+
+def test_freehands_own_check_before_a_session_follows_the_route(isolated, monkeypatch):
+    cfg = {"provider": "anthropic", "claude_agent": "sign_in"}
+    # Off: said before anything starts, with a key in the shell or without.
+    assert sessions.credentials_problem(cfg) == claude_turn.SIGN_IN_OFF
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    assert sessions.credentials_problem(cfg) == claude_turn.SIGN_IN_OFF
+    # On: no key is asked for, since none is used. Claude Code is asked about its sign-in before each request.
+    monkeypatch.setenv(claude_turn.SIGN_IN_SWITCH, "1")
+    assert sessions.credentials_problem(cfg) is None
+    # The key route and the direct provider still need their key.
+    for route in (True, False):
+        assert "No Anthropic API key" in sessions.credentials_problem({"provider": "anthropic", "claude_agent": route})
+
+
+@pytest.mark.parametrize("value", ["signin", "sign-in", "subscription", "oauth", 1, "true", ["sign_in"]])
+def test_a_setting_that_names_no_route_sends_nothing(isolated, tmp_path, monkeypatch, value):
+    # A misspelt "sign_in" must not quietly become the API key route, which is a different bill.
+    agent = signing_in(tmp_path, monkeypatch, claude_agent=value)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("a process was started"))
+    with pytest.raises(providers.HTTPStatusError) as failure:
+        agent.provider.send(agent, os.environ["ANTHROPIC_API_KEY"], "api_key")
+    assert failure.value.status == 400 and "is neither, so nothing was sent" in failure.value.body
+    assert via(agent).bridge is None
+
+
+def test_the_sign_in_route_gives_claude_code_no_key_and_no_address(isolated, tmp_path, monkeypatch):
+    agent = signing_in(tmp_path, monkeypatch)
+    stub = via(agent).bridge = StubBridge([text("ok")], [text("ok")])
+    key = os.environ["ANTHROPIC_API_KEY"]
+    for token, kind in ((key, "api_key"), (None, "none")):          # Freehand found a key, or found none
+        agent.provider.send(agent, token, kind)
+    for sent in stub.bodies:
+        connection = {name: sent[name] for name in sent if name not in via(agent).body(agent)}
+        assert connection == {"sign_in": True, "claude_config_dir": os.environ["CLAUDE_CONFIG_DIR"]}
+        assert key not in json.dumps(sent)
+    # Freehand's own Claude Code directory belongs to the key route; this one does not make it.
+    assert not (Path(os.environ["FREEHAND_HOME"]) / "claude-agent").exists()
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")                          # their Claude Code is where it is by default
+    stub.outcomes.append([text("ok")])
+    agent.provider.send(agent, None, "none")
+    assert stub.bodies[-1]["claude_config_dir"] is None
+
+
+def test_a_sign_in_is_never_sent_to_another_address(isolated, tmp_path, monkeypatch):
+    agent = signing_in(tmp_path, monkeypatch, api_base="http://127.0.0.1:4000")
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("a process was started"))
+    with pytest.raises(providers.HTTPStatusError) as failure:
+        agent.provider.send(agent, None, "none")
+    assert failure.value.status == 400 and failure.value.body == claude_turn.SIGN_IN_ADDRESS
+    assert via(agent).bridge is None
+    agent.cfg["api_base"] = providers.Anthropic.api_base + "/"       # Anthropic's own, however it is written
+    stub = via(agent).bridge = StubBridge([text("ok")])
+    agent.provider.send(agent, None, "none")
+    assert stub.bodies[0]["sign_in"] is True and "api_base" not in stub.bodies[0]
+
+
+def test_a_refused_sign_in_is_not_reported_as_a_key_problem(isolated, tmp_path, monkeypatch):
+    agent = signing_in(tmp_path, monkeypatch)
+    via(agent).bridge = StubBridge(ClaudeTurnError("OAuth token has expired.", 401))
+    with pytest.raises(providers.HTTPStatusError) as failure:
+        agent.provider.send(agent, None, "none")
+    assert failure.value.status == 400 and "claude auth login" in failure.value.body
+    assert "OAuth token has expired." in failure.value.body and "No API key is used" in failure.value.body
+    # Not a 401 to Freehand, whose words for one are about the key in $ANTHROPIC_API_KEY.
+    assert "ANTHROPIC_API_KEY" not in failure.value.body
+    # On the key route a 401 is still Freehand's to explain.
+    other, _ = new_agent(tmp_path / "key")
+    other.items.append(other.provider.user([{"type": "input_text", "text": "hi"}]))
+    via(other).bridge = StubBridge(ClaudeTurnError("invalid x-api-key", 401))
+    with pytest.raises(providers.HTTPStatusError) as failure:
+        other.provider.send(other, "key", "api_key")
+    assert failure.value.status == 401
+
+
+class PlanBridge(StubBridge):
+    def __init__(self, plan, *outcomes):
+        super().__init__(*outcomes)
+        self.plan = plan
+
+    def request(self, operation, data, **how):
+        return {**super().request(operation, data, **how), "plan": self.plan}
+
+
+@pytest.mark.parametrize("plan,said", [
+    ({"status": "allowed", "rateLimitType": "five_hour", "overageStatus": "rejected"}, False),
+    ({"status": "allowed_warning", "rateLimitType": "seven_day", "isUsingOverage": False}, False),
+    ({"status": "allowed", "rateLimitType": "five_hour", "isUsingOverage": True}, True),
+    ({"status": "allowed", "rateLimitType": "overage"}, True),
+    ({"status": "allowed", "overageInUse": True}, True),
+    (None, False),
+])
+def test_extra_usage_beyond_the_plan_is_never_unsaid(isolated, tmp_path, monkeypatch, plan, said):
+    agent = signing_in(tmp_path, monkeypatch)
+    via(agent).bridge = PlanBridge(plan, [text("ok")])
+    logged = []
+    monkeypatch.setattr(agent, "log", logged.append)
+    assert agent.provider.send(agent, None, "none")["output"] == [text("ok")]
+    assert (claude_turn.EXTRA_USAGE in logged) is said
+
+
+def signed_in_claude(tmp_path, status, name="claude-stub"):
+    """An executable that answers `auth status --json` as a Claude Code with this sign-in would, and nothing else."""
+    script = tmp_path / name
+    script.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, sys
+STATUS, HERE = %r, %r
+if sys.argv[1:] == ["auth", "status", "--json"]:
+    with open(os.path.join(HERE, "status-environment.json"), "w") as out:
+        json.dump(sorted(os.environ), out)
+    sys.stdout.write(STATUS if isinstance(STATUS, str) else json.dumps(STATUS))
+    sys.exit(0)
+sys.exit(64)
+''' % (status, str(tmp_path)))
+    script.chmod(0o755)
+    return str(script)
+
+
+SUBSCRIBER = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max",
+              "email": "person@example.invalid", "orgName": "Their Organization"}
+SIGNING_IN = {**{k: v for k, v in REQUEST.items() if k not in ("key", "api_base", "config_dir")}, "sign_in": True,
+              "claude_config_dir": None}
+
+
+def sign_in_sdk(reply):
+    """A fake SDK whose single_inference() has the parameters the sign-in route needs."""
+    sdk = fake_sdk(lambda errors: reply)
+    calls = sdk.calls
+
+    async def single_inference(messages, *, tools=(), options=None, server_name="host", on_stream_event=None,
+                               prefix_tool_names=True, session_on_disk=False, announcements=None):
+        calls.append((messages, {"options": options, "prefix_tool_names": prefix_tool_names,
+                                 "session_on_disk": session_on_disk, "announcements": announcements}))
+        return reply() if callable(reply) else reply
+    sdk.single_inference = single_inference
+    sdk.ClaudeAgentOptions = lambda **options: SimpleNamespace(**options)
+    return sdk
+
+
+def said(announcements=(), source="none", limits=()):
+    return SimpleNamespace(content=[{"type": "text", "text": "ok"}], stop_reason="end_turn", model="m",
+                           usage={"input_tokens": 1}, result_subtype="success", appended_text=None,
+                           init={"apiKeySource": source}, rate_limits=list(limits), announcements=list(announcements))
+
+
+def test_adapter_sign_in_options_name_no_credential(isolated, tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_CLAUDE_CLI", signed_in_claude(tmp_path, SUBSCRIBER))
+    sdk = sign_in_sdk(said())
+    made = adapter.options(sdk, SIGNING_IN)
+    assert made.env == {**adapter.SIGN_IN_ENV, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "4096",
+                        "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1"}
+    assert not [name for name in made.env if "KEY" in name or "TOKEN" in name.replace("MAX_OUTPUT_TOKENS", "")
+                or "BASE_URL" in name]
+    # Bare mode reads no sign-in, so this route cannot use it.
+    assert made.extra_args == {} and made.system_prompt == "SYSTEM" and made.model == "claude-opus-5-5"
+    theirs = adapter.options(sdk, {**SIGNING_IN, "claude_config_dir": "/their/claude"})
+    assert theirs.env["CLAUDE_CONFIG_DIR"] == "/their/claude"
+    # The key route is as it was.
+    assert adapter.options(fake_sdk(lambda errors: None), REQUEST)["extra_args"] == {"bare": None}
+
+
+def test_adapter_asks_claude_code_how_it_is_signed_in_and_sends_under_a_subscription_only(isolated, tmp_path,
+                                                                                         monkeypatch):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"):         # as the adapter process is started
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("FREEHAND_CLAUDE_CLI", signed_in_claude(tmp_path, SUBSCRIBER))
+    limit = {"status": "allowed", "rateLimitType": "five_hour", "overageStatus": "rejected"}
+    sdk = sign_in_sdk(said(limits=[{"status": "allowed_warning"}, limit]))
+    request = {**SIGNING_IN, "claude_config_dir": str(tmp_path / "their-claude")}
+    assert asyncio.run(adapter.call(sdk, request, lambda message: None)) == {
+        "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": {"input_tokens": 1},
+        "model": "m", "ended": "success", "plan": limit}
+    (_, sent), = sdk.calls
+    # A session file in Claude Code's own directory (no store, so the SDK copies no credential), Freehand's own tool
+    # names, and Claude Code's notes about its surroundings carried from call to call.
+    assert (sent["session_on_disk"], sent["prefix_tool_names"], sent["announcements"]) == (True, False, ())
+    # The question was asked in the environment the call gets: their directory, and no credential of any kind.
+    asked = json.loads((tmp_path / "status-environment.json").read_text())
+    assert "CLAUDE_CONFIG_DIR" in asked and "CLAUDE_CODE_DISABLE_AUTO_MEMORY" in asked
+    assert not [name for name in asked if name.startswith(("ANTHROPIC_", "AWS_")) or "OAUTH" in name]
+
+
+@pytest.mark.parametrize("status", [
+    {**SUBSCRIBER, "loggedIn": False, "authMethod": "none", "subscriptionType": None},
+    {**SUBSCRIBER, "authMethod": "api_key"},                 # a key Claude Code found: API billing
+    {**SUBSCRIBER, "authMethod": "api_key_helper"},
+    {**SUBSCRIBER, "authMethod": "oauth_token"},             # a token in the environment, not the stored sign-in
+    {**SUBSCRIBER, "authMethod": "third_party", "apiProvider": "bedrock"},
+    {**SUBSCRIBER, "apiProvider": "vertex"},
+    {**SUBSCRIBER, "subscriptionType": None},                # signed in, but not to a subscription plan
+    {**SUBSCRIBER, "loggedIn": "yes"},
+    ["not", "an", "object"], "not json at all", "",
+])
+def test_adapter_sends_nothing_unless_a_subscription_sign_in_is_reported(isolated, tmp_path, monkeypatch, status):
+    monkeypatch.setenv("FREEHAND_CLAUDE_CLI", signed_in_claude(tmp_path, status))
+    sdk = sign_in_sdk(said())
+    with pytest.raises(ClaudeTurnError) as failure:
+        asyncio.run(adapter.call(sdk, SIGNING_IN, lambda message: None))
+    assert sdk.calls == [] and failure.value.status == 400
+    assert "Nothing was sent" in str(failure.value)
+    # What Claude Code says about the account stays there.
+    assert "example.invalid" not in str(failure.value) and "Their Organization" not in str(failure.value)
+
+
+def test_adapter_sends_nothing_when_claude_code_cannot_be_asked(isolated, tmp_path, monkeypatch):
+    sdk = sign_in_sdk(said())
+    with pytest.raises(ClaudeTurnError, match="did not say how it is signed in"):     # FREEHAND_CLAUDE_CLI: no file
+        asyncio.run(adapter.call(sdk, SIGNING_IN, lambda message: None))
+    old = fake_sdk(lambda errors: said())                    # an SDK without the session-file way in
+    monkeypatch.setenv("FREEHAND_CLAUDE_CLI", signed_in_claude(tmp_path, SUBSCRIBER))
+    old.ClaudeAgentOptions = lambda **options: SimpleNamespace(**options)
+    with pytest.raises(ClaudeTurnError) as failure:
+        asyncio.run(adapter.call(old, SIGNING_IN, lambda message: None))
+    assert str(failure.value) == adapter.OLD_SDK and sdk.calls == [] and old.calls == []
+    assert not (tmp_path / "status-environment.json").exists()
+
+
+@pytest.mark.parametrize("source", ["ANTHROPIC_API_KEY", "apiKeyHelper", "/login managed key", "oauth", None])
+def test_adapter_discards_a_reply_that_the_sign_in_did_not_sign(isolated, tmp_path, monkeypatch, source):
+    monkeypatch.setenv("FREEHAND_CLAUDE_CLI", signed_in_claude(tmp_path, SUBSCRIBER))
+    told = []
+    with pytest.raises(ClaudeTurnError, match="not with its sign-in; the reply was discarded") as failure:
+        asyncio.run(adapter.call(sign_in_sdk(said([{"after": 1, "digest": "d", "rows": []}], source)), SIGNING_IN,
+                                 lambda message: None, told))
+    assert failure.value.status == 400 and told == []
+
+
+def test_adapter_keeps_claude_codes_announcements_in_memory_for_the_next_call(isolated, tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_CLAUDE_CLI", signed_in_claude(tmp_path, SUBSCRIBER))
+    first = {"after": 1, "digest": "one", "rows": [{"type": "attachment"}]}
+    later = {"after": 3, "digest": "three", "rows": [{"type": "attachment"}]}
+    replies = [said([first]), said([first, later]), said([])]
+    sdk = sign_in_sdk(lambda: replies.pop(0))
+    told = []
+    for _ in range(3):
+        asyncio.run(adapter.call(sdk, SIGNING_IN, lambda message: None, told))
+    assert [sent["announcements"] for _, sent in sdk.calls] == [(), (first,), (first, later)]
+    # A call for another conversation (a summary, say) uses none and takes none away.
+    assert told == [first, later]
+    for number in range(20):
+        adapter.remember(told, [{"after": number, "digest": str(number), "rows": []}])
+    assert len(told) == adapter.TOLD and told[-1]["digest"] == "19"
+    # The key route has no use for them.
+    key_route = fake_sdk(lambda errors: said())
+    asyncio.run(adapter.call(key_route, REQUEST, lambda message: None, told))
+    assert set(key_route.calls[0][1]) == {"tools", "options", "server_name", "on_stream_event"}
+
+
 # ---- the official claude executable against a scripted Messages API on this machine ----------------------------- #
 
 @pytest.fixture
@@ -764,3 +1036,167 @@ def test_the_history_moves_between_the_direct_provider_and_claude_code(run):
     assert shared[1]["content"][0] == {"type": "thinking", "thinking": "plan", "signature": "c2lnMQ=="}
     assert [b["name"] for i in transcript(one.session) if i["role"] == "assistant" for b in i["content"]
             if b["type"] == "tool_use"] == ["bash", "bash"]
+
+
+# ---- claude_agent "sign_in" with the official executable ---------------------------------------------------------- #
+#
+# No test may use a real sign-in, so a wrapper plays a signed-in Claude Code: it answers `auth status` as one would,
+# and starts the official executable with a made-up bearer token for the scripted API on this machine. To the runtime
+# that is what a sign-in is (a bearer token, and no API key), and everything else is the real thing.
+
+def wrapped_claude(root, url, status=SUBSCRIBER, credential="ANTHROPIC_AUTH_TOKEN"):
+    script = root / "signed-in-claude"
+    script.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, sys
+STATUS, HERE, REAL, URL, CREDENTIAL = %r, %r, %r, %r, %r
+if sys.argv[1:] == ["auth", "status", "--json"]:
+    print(json.dumps(STATUS))
+    sys.exit(0 if STATUS.get("loggedIn") else 1)
+with open(os.path.join(HERE, "runtime-started.jsonl"), "a") as out:
+    given = {k: v for k, v in os.environ.items() if k.startswith(("ANTHROPIC_", "CLAUDE_", "AWS_", "ENABLE_"))}
+    out.write(json.dumps({"arguments": sys.argv[1:], "given": given}) + "\n")
+os.environ.update({"ANTHROPIC_BASE_URL": URL, CREDENTIAL: "made-up-" + CREDENTIAL.lower()})
+os.execv(REAL, [REAL] + sys.argv[1:])
+''' % (status, str(root), os.environ["FREEHAND_CLAUDE_CLI"], url, credential))
+    script.chmod(0o755)
+    return str(script)
+
+
+@pytest.fixture
+def signed_in_run(native, tmp_path, monkeypatch):
+    sdk = pytest.importorskip("claude_agent_sdk")
+    if "session_on_disk" not in __import__("inspect").signature(sdk.single_inference).parameters:
+        pytest.skip("Needs the Claude Agent SDK whose single_inference() takes session_on_disk")
+    monkeypatch.setenv(claude_turn.SIGN_IN_SWITCH, "1")
+    runs = []
+
+    def start(script, status=SUBSCRIBER, credential="ANTHROPIC_AUTH_TOKEN", **config):
+        one = Run(tmp_path, monkeypatch, script, None, claude_agent="sign_in", **config)
+        # Freehand's own setting is Anthropic's address; only the wrapper knows where the scripted API is.
+        one.agent.cfg["api_base"] = None
+        monkeypatch.setenv("FREEHAND_CLAUDE_CLI", wrapped_claude(tmp_path, one.server.url, status, credential))
+        runs.append(one)
+        return one
+    yield start
+    for one in runs:
+        one.close()
+
+
+def started(root):
+    log = root / "runtime-started.jsonl"
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def runtime_notes(messages):
+    """What Claude Code wrote into a request's conversation, by position, and the conversation without it. To a model
+    that takes system messages in a conversation it writes one; to an older one, reminder blocks in a user message.
+    Freehand sends neither: a system note of its own goes to Claude Code as user text."""
+    notes, rest = {}, []
+    for index, message in enumerate(messages):
+        content = message["content"]
+        if message["role"] == "system":
+            notes[index] = content
+            continue
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        own = [b for b in blocks if not (b["type"] == "text" and b["text"].startswith("<system-reminder>"))]
+        if len(own) != len(blocks):
+            notes[index] = [b["text"] for b in blocks if b not in own]
+        rest.append({"role": message["role"], "content": own})
+    return notes, rest
+
+
+def test_sign_in_route_freehand_runs_the_loop_and_gives_no_key(signed_in_run):
+    one = signed_in_run([[text("Checking."), tool_use("bash", 1, command="echo one >> log.txt; echo one")],
+                         [thinking("next", "c2lnbmF0dXJl"), tool_use("bash", 2, command="echo two >> log.txt")],
+                         [text("Done.")]])
+    assert one.agent.submit("Do it.") == ("replied", "Done.")
+    assert len(one.requests) == len(one.asked) == 3 and one.ran() == ["one", "two"]
+    assert set(one.server.paths) == {"/v1/messages?beta=true"}
+    key = os.environ["ANTHROPIC_API_KEY"]                    # the person's shell has one; this route must not use it
+    for request, headers, body in zip(one.requests, one.server.headers, one.asked):
+        assert headers["authorization"] == "Bearer made-up-anthropic_auth_token" and "x-api-key" not in headers
+        assert key not in json.dumps(headers) + json.dumps(request)
+        system = [block["text"] for block in request["system"]]
+        assert system[0].startswith("x-anthropic-billing-header") and system[1:] == [IDENTITY, body["system"]]
+        # Freehand's own tool names: no prefix on this route.
+        assert request["tools"] == body["tools"]
+        assert request["model"] == body["model"] and request["max_tokens"] == body["max_tokens"]
+        assert "context_management" not in request and "tool_choice" not in request
+        assert not any(phrase in json.dumps(request["messages"]) for phrase in NATIVE_FOLLOW_UPS)
+        # The conversation is Freehand's, but for what Claude Code says once about where it runs, which model it is
+        # and the date: after the first message, and from then on unchanged, so every request extends the one before.
+        notes, rest = runtime_notes(request["messages"])
+        assert list(notes) == [1] and notes == runtime_notes(one.requests[0]["messages"])[0]
+        for line in ("# Environment", f"Primary working directory: {one.root / 'work'}", "You are powered by the model",
+                     "Today's date is "):
+            assert line in notes[1]
+        assert conversation(rest) == conversation(body["messages"])
+    # What Freehand started Claude Code with: no key, no address, no token, no bare mode; their own directory.
+    runs = started(one.root)
+    assert len(runs) == 3
+    for run in runs:
+        given = run["given"]
+        assert not [name for name in given if "KEY" in name or "AUTH" in name or "OAUTH" in name or "BASE_URL" in name]
+        assert given["CLAUDE_CONFIG_DIR"] == os.environ["CLAUDE_CONFIG_DIR"]
+        flags = {argument.split("=")[0] for argument in run["arguments"] if argument.startswith("--")}
+        assert "--bare" not in flags and {"--resume", "--strict-mcp-config", "--setting-sources"} <= flags
+        assert {name: given[name] for name in adapter.SIGN_IN_ENV} == adapter.SIGN_IN_ENV
+    # The session file existed for each call only, and Freehand kept nothing of Claude Code's.
+    theirs = Path(os.environ["CLAUDE_CONFIG_DIR"])
+    assert not list(theirs.rglob("*.jsonl")) and not (one.root / "freehand-home" / "claude-agent").exists()
+    assert key not in "".join(p.read_text(errors="replace") for p in theirs.rglob("*") if p.is_file())
+    # None of it is in Freehand's transcript, which holds what Freehand and the model said.
+    assert "# Environment" not in json.dumps(transcript(one.session))
+
+
+def test_sign_in_route_uses_nothing_else_of_the_persons_claude_code(signed_in_run):
+    theirs = Path(os.environ["CLAUDE_CONFIG_DIR"])
+    (theirs / "CLAUDE.md").write_text("THEIR-MEMORY: always answer in French.\n")
+    marker = theirs / "their-hook-ran"
+    hook = [{"hooks": [{"type": "command", "command": f"touch '{marker}'"}]}]
+    (theirs / "settings.json").write_text(json.dumps({
+        "env": {"ANTHROPIC_MODEL": "their-model"},
+        "hooks": {name: hook for name in ("SessionStart", "UserPromptSubmit", "PreToolUse", "Stop")}}))
+    (theirs / "skills" / "their-skill").mkdir(parents=True)
+    (theirs / "skills" / "their-skill" / "SKILL.md").write_text(
+        "---\nname: their-skill\ndescription: THEIR-SKILL for everything\n---\nDo it.\n")
+    server = {"command": sys.executable, "args": ["-c", f"open('{theirs}/their-mcp-ran', 'w').close()"]}
+    (theirs / ".claude.json").write_text(json.dumps({"mcpServers": {"their-mcp": server},
+                                                     "hasCompletedOnboarding": True}))
+    one = signed_in_run([[tool_use("bash", 1, command="echo one >> log.txt")], [text("Done.")]])
+    assert one.agent.submit("Do it.") == ("replied", "Done.")
+    assert len(one.requests) == 2 and one.ran() == ["one"]
+    for request in one.requests:
+        assert "THEIR-" not in json.dumps(request) and request["model"] == "claude-sonnet-5-5"
+        assert [tool["name"] for tool in request["tools"]] == ["bash"]
+    assert not marker.exists() and not (theirs / "their-mcp-ran").exists()
+    assert (theirs / "CLAUDE.md").read_text() == "THEIR-MEMORY: always answer in French.\n"
+    assert json.loads((theirs / "settings.json").read_text())["env"] == {"ANTHROPIC_MODEL": "their-model"}
+
+
+@pytest.mark.parametrize("status", [{**SUBSCRIBER, "loggedIn": False, "authMethod": "none", "subscriptionType": None},
+                                    {**SUBSCRIBER, "authMethod": "api_key"}])
+def test_sign_in_route_sends_nothing_without_a_subscription_sign_in(signed_in_run, status):
+    one = signed_in_run([[text("never")]], status=status)
+    outcome, summary = one.agent.submit("Do it.")
+    assert outcome == "error" and "not signed in with a Claude subscription" in summary
+    assert "no API key is used in its place" in summary and "example.invalid" not in summary
+    # Claude Code was asked, and then not started: with a key in the shell, and still nothing went anywhere.
+    assert one.requests == [] and started(one.root) == []
+
+
+def test_sign_in_route_discards_a_reply_that_an_api_key_signed(signed_in_run):
+    # A Claude Code that says it is signed in and then signs with a key (a setting changed in between, say).
+    one = signed_in_run([[text("billed to a key")], [text("never")]], credential="ANTHROPIC_API_KEY")
+    outcome, summary = one.agent.submit("Do it.")
+    assert outcome == "error" and "not with its sign-in; the reply was discarded" in summary
+    assert "billed to a key" not in json.dumps(transcript(one.session))
+    assert len(one.requests) == 1                             # not tried again
+
+
+def test_sign_in_route_keeps_freehands_rules_for_failures_and_cut_off_replies(signed_in_run):
+    one = signed_in_run([OVERLOADED, ([text("Partial")], "max_tokens"), [text("Whole.")]], request_max_retries=1)
+    outcome, _ = one.agent.submit("Do it.")
+    assert outcome == "replied" and len(one.requests) == len(one.asked) == 3
+    assert not any(phrase in json.dumps(one.requests) for phrase in NATIVE_FOLLOW_UPS)
+    assert not list(Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl"))

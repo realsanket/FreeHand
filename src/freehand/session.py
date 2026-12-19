@@ -399,6 +399,12 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         if not copilot.available():
             return copilot.INSTALL
         return None if copilot.ready() else "Not signed in with GitHub Copilot. Run `freehand login copilot`."
+    if name == providers.ANTHROPIC:
+        from freehand.runtime import claude_turn
+        if cfg.get("claude_agent") == claude_turn.SIGN_IN:
+            # Claude Code signs these with its own sign-in, and is asked about it before each request. Off unless
+            # the person turned the route on, and then a key at hand changes nothing.
+            return None if os.environ.get(claude_turn.SIGN_IN_SWITCH) == "1" else claude_turn.SIGN_IN_OFF
     mode = str(cfg.get("auth") or "auto")
     env = str(providers.key_env(cfg, prov) or "")
     if mode == "google":
