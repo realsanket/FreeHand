@@ -22,6 +22,8 @@ def config_of(settings: dict) -> dict:
 def label(config: dict) -> str:
     if config.get("provider") == providers.COPILOT:
         return "GitHub Copilot"
+    if config.get("provider") == providers.CLAUDE_AGENT:
+        return "Anthropic (Claude Code runtime)"
     if config.get("gateway"):
         return "Gateway"
     name, base, env = identity(config)[:3]
@@ -96,6 +98,12 @@ def credential(config: dict) -> dict:
         return {"source": "sign-in" if copilot.ready() else "", "variable": "COPILOT_GITHUB_TOKEN",
                 "ready": copilot.ready(), "saved": False}
     mode = config.get("auth") or "auto"
+    if prov.name == providers.CLAUDE_AGENT and mode == "claude_code":
+        # Claude Code's own sign-in, which it is asked about before each request: Freehand holds nothing of it, and
+        # says only whether the person has turned the route on.
+        from freehand.runtime import claude_turn
+        ready = os.environ.get(claude_turn.SIGN_IN_SWITCH) == "1"
+        return {"source": "sign-in" if ready else "", "variable": "", "ready": ready, "saved": False}
     if mode == "google":                                    # Vertex AI: the Google Cloud sign-in, never a saved key
         ready = auth.google_problem() is None
         return {"source": "sign-in" if ready else "", "variable": "", "ready": ready, "saved": False}
@@ -160,8 +168,12 @@ def validate(config: Any) -> dict:
     validate_advanced(config)
     config = {k: deepcopy(v) for k, v in config.items() if v is not None}
     config.setdefault("provider", providers.RESPONSES)
-    require(config.get("auth") != "none" or config["provider"] != providers.ANTHROPIC,
+    require(config.get("auth") != "none" or providers.format_of(config["provider"]) != providers.ANTHROPIC,
             "Anthropic Messages currently requires an API key; use an API-key connection.")
+    if config["provider"] == providers.CLAUDE_AGENT:
+        require(config.get("auth") in (None, "auto", "api_key") and not config.get("gateway")
+                and not config.get("request_extra"),
+                "The Claude Code runtime takes an Anthropic API key, and no gateway or extra request fields.")
     if config["provider"] == providers.COPILOT:
         require(config.get("auth") in (None, "auto") and not config.get("gateway")
                 and not config.get("request_extra") and not config.get("max_output_tokens")

@@ -527,6 +527,10 @@ class Hub:
             return "copilot"
         if name == providers.RESPONSES and base == own:
             return "chatgpt" if plan_signs(s) else "openai"
+        if name == providers.CLAUDE_AGENT:
+            # With a key it is Anthropic's row, whose key it is. Claude Code's own sign-in has no row: Freehand holds
+            # nothing of it to list.
+            return "anthropic" if base == own and s.get("auth") in (None, "auto", "api_key") else None
         return session.service_of(name, base)
 
     def settings(self, cwd: Path | None) -> dict[str, Any]:

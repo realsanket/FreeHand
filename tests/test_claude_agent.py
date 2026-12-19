@@ -23,10 +23,13 @@ def test_unavailable_adapter_does_not_replace_a_connection_or_convert_history(tm
     path = agent.h / "transcript.json"
     before = path.read_bytes()
     with pytest.raises(ValueError, match="cannot move"):
-        agent.switch_api("offline", "claude-agent")
+        agent.switch_api("offline", "claude-session")
     assert type(agent.provider) is providers.Anthropic
     assert path.read_bytes() == before
-    assert "claude-agent" not in providers.PROVIDERS
+    # The session driver this file tests is no provider. The claude-agent provider is the one-reply route
+    # (claude_turn, tests/test_claude_turn.py), which Freehand's own loop drives.
+    assert "claude-session" not in providers.PROVIDERS
+    assert providers.PROVIDERS["claude-agent"] is providers.ClaudeAgent
 
 
 def run_tool_turn(agent, call_id, text, args):

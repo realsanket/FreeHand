@@ -378,8 +378,19 @@ def cmd_models(args: argparse.Namespace) -> int:
         else:
             print("Catalog sync is disabled (`model_catalog_url` is empty/null) or returned no entries.")
         return 0
-    settings, gw = session.load_settings(), None if args.provider else session.gateway()
+    settings, gw = providers.migrated(session.load_settings()), None if args.provider else session.gateway()
     name = args.provider or settings.get("provider") or providers.RESPONSES
+    if name == providers.CLAUDE_AGENT and not args.provider and settings.get("auth") == "claude_code":
+        # Claude Code's own sign-in: the models are the ones Claude Code itself says the account has. No key is used.
+        from freehand.runtime import claude_turn
+        try:
+            listed = claude_turn.models(settings)
+        except (claude_turn.ClaudeTurnError, providers.HTTPStatusError) as exc:
+            print(f"Could not list Claude Code's models: {getattr(exc, 'body', None) or exc}", file=sys.stderr)
+            return 1
+        for model in listed.get("models") or []:
+            print(model["id"])
+        return 0
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         try:
@@ -411,7 +422,7 @@ def cmd_models(args: argparse.Namespace) -> int:
             if not key and base.rstrip("/") == prov.api_base.rstrip("/"):
                 print(session.credentials_problem({"provider": name}) or f"Set {env}.", file=sys.stderr)
                 return 1
-            if name == providers.ANTHROPIC:
+            if providers.format_of(name) == providers.ANTHROPIC:
                 models = [{"slug": m["slug"], "name": m.get("display_name") or m["slug"]}
                           for m in session.refresh_models(key, base, name, timeout=5)]
             else:
@@ -428,7 +439,7 @@ def cmd_models(args: argparse.Namespace) -> int:
 def _tool_outputs(items: list[dict[str, Any]], prov_name: str) -> list[str]:
     if prov_name == providers.RESPONSES:
         return [str(i.get("output") or "") for i in items if i.get("type") == "function_call_output"]
-    if prov_name == providers.ANTHROPIC:
+    if providers.format_of(prov_name) == providers.ANTHROPIC:
         return [str(b.get("content") or "") for i in items
                 if i.get("role") == "user" and isinstance(i.get("content"), list)
                 for b in i["content"] if isinstance(b, dict) and b.get("type") == "tool_result"]
@@ -501,6 +512,9 @@ def cmd_check(args: argparse.Namespace) -> int:
                 result = copilot.invoke("models")
                 copilot.remember(result["status"])
                 listed = result["models"]
+            elif prov_name == providers.CLAUDE_AGENT and cfg.get("auth") == "claude_code":
+                from freehand.runtime import claude_turn
+                listed = [{"slug": m["id"]} for m in claude_turn.models(cfg).get("models") or []]
             else:
                 listed = sess.refresh_models(key or "", base, prov_name)
             slugs = [str(m.get("slug")) for m in listed if m.get("slug")]

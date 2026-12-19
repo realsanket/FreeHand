@@ -28,7 +28,7 @@ from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
-                  providers.COPILOT: "auto"}
+                  providers.COPILOT: "auto", providers.CLAUDE_AGENT: "claude-opus-5-5"}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
@@ -392,6 +392,7 @@ def set_default_provider(name: str, extra: dict[str, Any] | None = None) -> list
 def credentials_problem(cfg: dict[str, Any]) -> str | None:
     """Why a session with this config has nothing to sign its requests with, in words for the person. None when it
     has, and for any service but the two public ones: a gateway or a local server may need no key at all."""
+    cfg = providers.migrated(cfg)
     name = str(cfg.get("provider") or providers.RESPONSES)
     prov = providers.get(name)
     if name == providers.COPILOT:
@@ -399,9 +400,13 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         if not copilot.available():
             return copilot.INSTALL
         return None if copilot.ready() else "Not signed in with GitHub Copilot. Run `freehand login copilot`."
-    if name == providers.ANTHROPIC:
+    if name == providers.CLAUDE_AGENT or (name == providers.ANTHROPIC and cfg.get("claude_agent")):
         from freehand.runtime import claude_turn
-        if cfg.get("claude_agent") == claude_turn.SIGN_IN:
+        try:
+            chosen = claude_turn.route(cfg)
+        except providers.HTTPStatusError as exc:         # settings that name no route, or two: said before a request
+            return str(exc.body)
+        if chosen == claude_turn.SIGN_IN:
             # Claude Code signs these with its own sign-in, and is asked about it before each request. Off unless
             # the person turned the route on, and then a key at hand changes nothing.
             return None if os.environ.get(claude_turn.SIGN_IN_SWITCH) == "1" else claude_turn.SIGN_IN_OFF
@@ -417,7 +422,7 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         return None                         # (only OpenAI's own address gets the sign-in: agent.plan_signs)
     if mode in ("auto", "api_key") and providers.api_key(env):
         return None
-    if name == providers.ANTHROPIC:
+    if providers.format_of(name) == providers.ANTHROPIC:
         return (f"No Anthropic API key. Save one with `freehand login anthropic`, or set {env}.\n"
                 "(Claude subscriptions cannot be used; Claude models need an API key.)")
     if mode == "chatgpt":
@@ -439,7 +444,7 @@ def models_cache() -> dict[str, Any]:
 def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSES,
                    timeout: float = 60) -> list[dict[str, Any]]:
     """Fetch the model list with its metadata (context windows) and cache it in $FREEHAND_HOME/models.json."""
-    if provider == providers.ANTHROPIC:
+    if providers.format_of(provider) == providers.ANTHROPIC:      # with a key, Anthropic's API lists the models
         with providers.anthropic_client(token, api_base, max_retries=0, timeout=timeout) as client:
             # One page is enough for discovery; iterating the SDK pager can issue unbounded requests.
             models = [{"slug": m.id, "display_name": m.display_name, "context_window": m.max_input_tokens,
@@ -579,7 +584,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.
     config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
-    return config
+    return providers.migrated(config)           # a session is written in today's names; the settings are left alone
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,

@@ -255,9 +255,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
                              "not make the next call write the whole context again; null or 0 = never",
         "cache_keepalive_max": "most refreshes during one command; null = as many as cost less than writing the "
                                "context again at the model's prices",
-        "claude_agent": "anthropic: send each model request through the official Claude Code runtime (Claude Agent "
-                        "SDK), one reply at a time, with the API key; the loop, the transcript and the tools stay "
-                        "Freehand's",
+        "claude_agent": "anthropic: the older spelling of the claude-agent provider, which sends each model request "
+                        "through the official Claude Code runtime (Claude Agent SDK), one reply at a time, with the "
+                        "API key; the loop, the transcript and the tools stay Freehand's",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
@@ -929,7 +929,7 @@ class Agent:
         if not data.get("api_key_env"):
             # Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by the address.
             cfg["api_key_env"] = None
-        self.cfg = cfg
+        self.cfg = _providers.migrated(cfg)
 
     def load_prompt(self) -> None:
         p = self.h / "prompt.md"
@@ -965,10 +965,12 @@ class Agent:
         self._last_wire, self._keepalive_off = None, False
         self.edited_pending = False
         if before:
-            self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
-                              f"{self.h / 'transcript.json'} was converted to the "
-                              f"{_providers.FORMAT_NAMES.get(provider, provider)} API format; earlier reasoning could "
-                              f"not be carried over.")
+            if {old, provider} != {_providers.ANTHROPIC, _providers.CLAUDE_AGENT}:
+                self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
+                                  f"{self.h / 'transcript.json'} was converted to the "
+                                  f"{_providers.FORMAT_NAMES.get(provider, provider)} API format; earlier reasoning "
+                                  f"could not be carried over.")
+            # Otherwise nothing was converted and nothing left out (the same API by another way), so nothing is said.
             self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
                          items_after=len(items))
             self.save_transcript()
@@ -1120,6 +1122,8 @@ class Agent:
         if self.provider.name == _providers.COPILOT:
             return None, "copilot"
         mode = str(self.cfg.get("auth") or "auto")
+        if self.provider.name == _providers.CLAUDE_AGENT and mode == "claude_code":
+            return None, "claude_code"          # Claude Code's own sign-in: no key is looked for, here or anywhere
         if mode == "google":
             return _auth.google_token(force_refresh), "google"
         if plan_signs(self.cfg):

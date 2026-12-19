@@ -25,8 +25,8 @@ replaced by defaults and never written over.
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
-| `provider` | `openai-responses`, `anthropic`, `openai-chat` | `openai-responses` | the API of new sessions; `--provider` overrides it for one |
-| `model` | a model name | `gpt-6.1-sol`, or `claude-opus-5-5` with `anthropic` | written by `/model`; `--model` overrides it |
+| `provider` | `openai-responses`, `anthropic`, `openai-chat`, `claude-agent` | `openai-responses` | the API of new sessions; `--provider` overrides it for one. `claude-agent` is Anthropic's API through the Claude Code runtime, with the API key: see [claude-agent.md](claude-agent.md) |
+| `model` | a model name | `gpt-6.1-sol`, or `claude-opus-5-5` with `anthropic` and `claude-agent` | written by `/model`; `--model` overrides it |
 | `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max` | `high` | written by `/effort`; `--effort` overrides it |
 | `service_tier` | a tier name or `null` | none | `openai-responses` only: explicit processing tier; unset omits it |
 | `api_base` | a URL | the provider's own | where requests go; the OpenAI ones include `/v1` |
@@ -37,7 +37,7 @@ replaced by defaults and never written over.
 | `bash_timeout_s` | seconds | `120` | how long a command runs when the model does not say |
 | `cache_keepalive_s` | seconds | `240` | Anthropic cache refresh interval during commands; `0` or `null` disables it |
 | `cache_keepalive_max` | count or `null` | `null` | optional cap on refreshes per command |
-| `claude_agent` | boolean | `false` | `anthropic` only: send each model request through the Claude Code runtime, with the API key: see [claude-agent.md](claude-agent.md) |
+| `claude_agent` | boolean | `false` | the older spelling of `"provider": "claude-agent"`, on `anthropic`; still read, and never written back: see [claude-agent.md](claude-agent.md) |
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
 | `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |

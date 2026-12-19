@@ -153,7 +153,11 @@ def capture(agent: Any) -> list[dict[str, Any]]:
         limit = min(cap, MAX_BYTES) if type(cap) is int and cap > 0 else MAX_BYTES
         return _store(agent.h, local_data(url, workdir, agent.h, limit))
 
-    return _replace(agent.items, agent.provider.name, freeze)
+    try:
+        from .providers import format_of
+    except ImportError:
+        from providers import format_of
+    return _replace(agent.items, format_of(agent.provider.name), freeze)
 
 
 def outgoing(agent: Any, provider: str) -> list[dict[str, Any]]:

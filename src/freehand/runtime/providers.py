@@ -49,6 +49,7 @@ except ImportError:                    # run as a script (container mode)
     from calltrace import mark_cache_points  # noqa: E402
 
 COPILOT = "copilot"
+CLAUDE_AGENT = "claude-agent"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
 
 
@@ -1523,7 +1524,9 @@ class Anthropic:
             self._claude_agent.close()
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
-        if agent.cfg.get("claude_agent"):
+        if agent.cfg.get("claude_agent") or agent.cfg.get("provider") == CLAUDE_AGENT:
+            # Also when the settings name the claude-agent provider and this object is not it: what they say is
+            # never answered by a request of Freehand's own to the API.
             return self.claude_agent().send(agent, token, kind)
         try:
             import anthropic
@@ -1717,11 +1720,43 @@ class Copilot(Chat):
             agent._resp = None
 
 
-PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot}
+class ClaudeAgent(Anthropic):
+    """Claude through the official Claude Code runtime (the Claude Agent SDK), one reply per call. The transcript, the
+    tools and the request are the Anthropic provider's; claude_turn.ClaudeTurn is the way to the model. The `auth`
+    setting says who signs the requests. docs/claude-agent.md."""
+    name = CLAUDE_AGENT
+
+    def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
+        return self.claude_agent().send(agent, token, kind)
+
+
+PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot, CLAUDE_AGENT: ClaudeAgent}
+# A provider whose transcript is written in another provider's format, by name.
+FORMATS = {COPILOT: CHAT, CLAUDE_AGENT: ANTHROPIC}
+
+
+def format_of(name: Any) -> Any:
+    """The transcript format a provider writes: its own name, or the provider's whose format it shares."""
+    return FORMATS.get(name, name)
+
+
+def migrated(cfg: dict[str, Any]) -> dict[str, Any]:
+    """*cfg* in today's names. The anthropic provider's `claude_agent` setting (true, or "sign_in") became the
+    claude-agent provider and its `auth`. A value the setting never had is left as it is, for the request to refuse."""
+    legacy = cfg.get("claude_agent")
+    if (cfg.get("provider") != ANTHROPIC or (legacy is not True and legacy != "sign_in")
+            or cfg.get("auth") not in (None, "auto", "api_key")):
+        return cfg
+    out = {k: v for k, v in cfg.items() if k != "claude_agent"}
+    out["provider"] = CLAUDE_AGENT
+    if legacy == "sign_in":
+        out["auth"] = "claude_code"
+    return out
 
 
 # ---- switching APIs mid-session (/model across Responses, Anthropic Messages and Chat Completions) ----------------- #
-FORMAT_NAMES = {RESPONSES: "OpenAI Responses", ANTHROPIC: "Anthropic Messages", CHAT: "Chat Completions"}
+FORMAT_NAMES = {RESPONSES: "OpenAI Responses", ANTHROPIC: "Anthropic Messages", CHAT: "Chat Completions",
+                CLAUDE_AGENT: "Anthropic Messages"}
 _OTHER_URL_IMAGE = "[harness] an image that was not inline data was left out when the transcript changed format"
 _ANTHROPIC_TOOL_ID = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
@@ -1930,12 +1965,12 @@ def chat_to_responses(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def convert(items: list[dict[str, Any]], src: str, dst: str) -> list[dict[str, Any]] | None:
     """*items* in the transcript format of *dst*, or None when *src* or *dst* is unknown."""
-    if src == dst and src in PROVIDERS:
-        return items
-    to_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_responses,
-               CHAT: chat_to_responses, COPILOT: chat_to_responses}.get(src)
-    from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic,
-                 CHAT: responses_to_chat, COPILOT: responses_to_chat}.get(dst)
+    if src not in PROVIDERS or dst not in PROVIDERS:
+        return None
+    if src == dst or {src, dst} == {ANTHROPIC, CLAUDE_AGENT}:
+        return items               # one format read by the same models: nothing to convert, signed reasoning kept
+    to_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_responses, CHAT: chat_to_responses}.get(format_of(src))
+    from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic, CHAT: responses_to_chat}.get(format_of(dst))
     return from_resp(to_resp(items)) if to_resp and from_resp else None
 
 def get(name: str | None) -> Any:

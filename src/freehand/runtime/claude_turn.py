@@ -1,4 +1,4 @@
-"""Claude through the official Claude Code runtime, one reply at a time (the `claude_agent` setting).
+"""Claude through the official Claude Code runtime, one reply at a time (the `claude-agent` provider).
 
 Standard library only. `ClaudeTurn` builds the request the Anthropic provider would send and gives it to
 `python -m freehand.claude_turn`, which has Claude Code send it to the model once and returns the reply. The loop, the
@@ -10,12 +10,15 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import pathlib
 import queue
+import re
 import signal
 import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 try:
@@ -25,16 +28,20 @@ except ImportError:
     import providers
     import pylaunch
 
-INSTALL = ("The claude_agent setting needs the Claude Agent SDK that has single_inference() in Freehand's own "
+INSTALL = ("The claude-agent provider needs the Claude Agent SDK that has single_inference() in Freehand's own "
            "environment, and the claude executable: see docs/claude-agent.md.")
 RESULTS_LAST = ("Claude Code adds a line of its own after tool results that no text follows, and the transcript "
-                "would not hold it. Keep status_line on while claude_agent is set.")
+                "would not hold it. Keep status_line on with the claude-agent provider.")
 NO_SIGN_IN = "Claude Code is given an Anthropic API key and nothing else: no Claude sign-in is read or offered."
-# claude_agent "sign_in": Claude Code answers with the sign-in it holds itself, and Freehand gives it no key. Anthropic
-# lets an application route requests through a Claude subscription only with its approval, so this stays off unless
-# the person turns it on for themselves on their own machine. docs/claude-agent.md has the terms it rests on.
-SIGN_IN = "sign_in"
+# Who signs the requests is the provider's `auth` setting: an Anthropic API key that Freehand gives Claude Code
+# ("api_key", the default), or the sign-in Claude Code holds itself ("claude_code"), for which Freehand gives it no
+# key. Anthropic lets an application route requests through a Claude subscription only with its approval, so the
+# second stays off unless the person turns it on for themselves on their own machine. docs/claude-agent.md has the
+# terms it rests on. The anthropic provider's older `claude_agent` setting (true, "sign_in") still names the same two.
+KEY, SIGN_IN = "api_key", "sign_in"
+SIGN_IN_AUTH = "claude_code"
 SIGN_IN_SWITCH = "FREEHAND_CLAUDE_SIGN_IN"
+EXTRA_USAGE_SWITCH = "FREEHAND_CLAUDE_EXTRA_USAGE"
 SIGN_IN_OFF = ("Claude Code's own sign-in is not a route Freehand offers: Anthropic's terms let an application send "
                "requests under a Claude subscription only with Anthropic's approval. Nothing was sent, and no API key "
                "is used in its place. docs/claude-agent.md says what this is and when it may be used.")
@@ -44,7 +51,31 @@ SIGN_IN_REFUSED = ("Anthropic did not accept Claude Code's sign-in (HTTP 401): {
                    "`claude auth login`. No API key is used in its place.")
 EXTRA_USAGE = ("Claude Code reports that this reply was billed as extra usage on the Claude account, beyond the "
                "plan's limit.")
+EXTRA_USAGE_STOP = ("The last reply was billed as extra usage on the Claude account, beyond the plan's limit, so "
+                    "Freehand sends nothing more until that limit resets. Extra usage is the account's own setting "
+                    "(`/usage-credits` in Claude Code); no setting of a single run turns it off. To go on at that "
+                    "price, set " + EXTRA_USAGE_SWITCH + "=1.")
+EXTRA_USAGE_NEXT = ("Claude Code reports that the Claude plan's limit is reached{kind} and that extra usage is turned "
+                    "on for the account, so the next request would be billed as extra usage. Freehand sends nothing "
+                    "more until that limit resets{when}. Extra usage is the account's own setting (`/usage-credits` "
+                    "in Claude Code); no setting of a single run turns it off. To go on at that price, set "
+                    + EXTRA_USAGE_SWITCH + "=1.")
+PLAN_LIMIT = ("The Claude plan's limit is reached{kind}{when}. Claude Code sent nothing more, and Freehand does not "
+              "try again or use an API key in its place.")
+UNTESTED = ("Claude Code {version} is not a version Freehand's one-request checks have been run against (see "
+            "docs/claude-agent.md). Each reply is still checked.")
+SWEPT = ("Removed {count} Claude Code session file(s) that a Freehand which was stopped without warning had left in "
+         "Claude Code's directory.")
+KEPT = ("Left {count} Claude Code session file(s) of an earlier Freehand where they are: they were changed or "
+        "continued after Freehand wrote them, so they are no longer Freehand's to remove.")
 UNKNOWN_ROUTE = 'claude_agent is true (an Anthropic API key) or "sign_in"; {value!r} is neither, so nothing was sent.'
+UNKNOWN_AUTH = ('With the claude-agent provider, auth is "api_key" (an Anthropic API key, the default) or '
+                '"claude_code"; {value!r} is neither, so nothing was sent.')
+TWO_ROUTES = ("The settings name two different credentials for Claude Code (auth {auth!r} and claude_agent "
+              "{legacy!r}), so nothing was sent. Remove claude_agent.")
+ALREADY_GONE = "it was already gone"         # the SDK's word for a record whose file is not there any more
+STOP_WAIT = 10.0     # seconds an adapter gets to stop Claude Code and tidy up when asked, before both are killed
+LEAVE_WAIT = 3.0     # seconds it gets to leave by itself once its input ends or it is told to terminate
 # What would choose Claude Code's sign-in, endpoint or settings for it. Freehand names those itself, for each request.
 THEIRS = ("ANTHROPIC_", "CLAUDE_", "AWS_BEARER_TOKEN_BEDROCK")
 
@@ -54,6 +85,7 @@ class ClaudeTurnError(Exception):
         super().__init__(message)
         self.status = status
         self.answered = False
+        self.plan: dict[str, Any] = {}           # the plan's state as Claude Code last reported it, if it did
 
 
 def adapter_env(env: Any = None) -> dict[str, str]:
@@ -71,24 +103,71 @@ def config_dir() -> str:
     return str(path)
 
 
+def records_dir() -> str:
+    """Freehand's own folder for the records of the session files it has Claude Code read. A call removes its file
+    when it ends; one whose process was killed is found again by its record and removed then."""
+    return str(auth.home() / "claude-agent-records")
+
+
+def route(cfg: Any) -> str:
+    """Which credential Claude Code is to use, from the settings alone: KEY or SIGN_IN. Settings that name neither,
+    or both, are an error; nothing is guessed."""
+    legacy, mode = cfg.get("claude_agent"), cfg.get("auth")
+    if cfg.get("provider") != providers.CLAUDE_AGENT:
+        # The older spelling, on the anthropic provider, where auth never chose between the two.
+        if mode not in (None, "auto", "api_key"):
+            raise providers.HTTPStatusError(400, UNKNOWN_AUTH.format(value=mode))
+        if legacy is True:
+            return KEY
+        if legacy == SIGN_IN:
+            return SIGN_IN
+        raise providers.HTTPStatusError(400, UNKNOWN_ROUTE.format(value=legacy))
+    chosen = (KEY if mode in (None, "auto", "api_key") else SIGN_IN if mode == SIGN_IN_AUTH else None)
+    if chosen is None:
+        raise providers.HTTPStatusError(400, UNKNOWN_AUTH.format(value=mode))
+    if legacy not in (None, False) and legacy != (True if chosen == KEY else SIGN_IN):
+        raise providers.HTTPStatusError(400, TWO_ROUTES.format(auth=mode, legacy=legacy))
+    return chosen
+
+
+def alive(pid: Any) -> bool:
+    """Whether a process with this id still exists. Unknown counts as gone where it cannot be asked."""
+    if os.name == "nt" or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 class Bridge:
     """JSON lines to and from the adapter process, which holds the Python 3.10+ SDK."""
 
     def __init__(self) -> None:
         self.process: Any = None
         self.events: Any = queue.Queue()
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()                 # one call at a time
+        self.writing = threading.Lock()              # one writer on the adapter's input at a time
+        self.interrupted = threading.Event()         # close() during a call: the call stops itself
+        self.sequence = 0
+        self.runtime: Any = None                     # Claude Code's process id while a call runs
+        self.last_stop = ""                          # how the last abandoned call ended: "asked" or "killed"
+        self.last_runtime: Any = None                # Claude Code's process id in that call, when it had started
+        self.gone = True                             # whether everything of the last killed adapter was seen gone
 
     def start(self) -> None:
         if self.process is not None and self.process.poll() is None:
             return
-        self.close()
+        self.kill()                                  # a dead one: what it left is removed
         python = os.environ.get("FREEHAND_CLAUDE_PYTHON") or sys.executable
         try:
             proc = subprocess.Popen(pylaunch.module_command("freehand.claude_turn", python=python),
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     text=True, encoding="utf-8", env=adapter_env(),
-                                    # Its own process group: stopping a call stops Claude Code with the adapter.
+                                    # Its own process group: what has to be killed is killed together.
                                     start_new_session=os.name != "nt")
         except OSError:
             raise ClaudeTurnError("Could not start the Claude Code adapter. " + INSTALL) from None
@@ -115,23 +194,29 @@ class Bridge:
                 notify: Callable[[dict[str, Any]], Any] | None = None,
                 check: Callable[[], Any] | None = None) -> Any:
         with self.lock:
+            self.interrupted.clear()
             self.start()
+            self.sequence += 1
+            number = self.sequence
             try:
                 proc, events = self.process, self.events
-                payload = json.dumps({"operation": operation, **data}) + "\n"
+                payload = json.dumps({"operation": operation, "id": number, **data}) + "\n"
 
                 def write() -> None:
-                    try:
-                        proc.stdin.write(payload)
-                        proc.stdin.flush()
-                    except (OSError, ValueError):
-                        events.put({"error": "Could not send the request to the Claude Code adapter."})
+                    with self.writing:
+                        try:
+                            proc.stdin.write(payload)
+                            proc.stdin.flush()
+                        except (OSError, ValueError):
+                            events.put({"error": "Could not send the request to the Claude Code adapter."})
                 # A large transcript must not block the person's stop while it is written.
                 threading.Thread(target=write, name="freehand-claude-write", daemon=True).start()
                 deadline = time.monotonic() + timeout
                 while True:
                     if check:
                         check()
+                    if self.interrupted.is_set():
+                        raise ClaudeTurnError("The call to Claude Code was stopped.", 0)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise ClaudeTurnError("Claude Code timed out.", 0)
@@ -141,39 +226,235 @@ class Bridge:
                         continue
                     if not isinstance(message, dict):
                         raise ClaudeTurnError("The Claude Code adapter sent an invalid response.", 0)
+                    if message.get("id") not in (None, number):
+                        continue                            # of a call that was stopped
+                    if "swept" in message:
+                        if notify:
+                            notify(message)
+                        continue
+                    if "runtime" in message:
+                        self.runtime = message["runtime"]
+                        continue
                     if "error" in message:
                         # No status: no answer came at all (the adapter or Claude Code stopped, or never started).
                         error = ClaudeTurnError(str(message["error"]), int(message.get("status") or 0))
                         error.answered = "status" in message         # said by the adapter, which is still usable
+                        error.plan = message.get("plan") or {}
                         raise error
                     if "result" in message:
                         return message["result"]
+                    if message.get("stopped"):
+                        raise ClaudeTurnError("The Claude Code adapter stopped the call.", 0)
                     deadline = time.monotonic() + timeout       # the reply is arriving
                     if notify:
                         notify(message)
             except BaseException as exc:
                 if not getattr(exc, "answered", False):
-                    # Whatever was in flight is abandoned with its process: no reply of it may be used later.
-                    self.close()
+                    # Whatever was in flight is abandoned: no reply of it may be used later.
+                    self.abandon(number)
                 raise
+            finally:
+                self.runtime = None
 
-    def close(self) -> None:
-        atexit.unregister(self.close)
+    def abandon(self, number: int) -> None:
+        """Stop the call in flight. The adapter is asked first: it has Claude Code drop the request and leave,
+        removes the session file, says so, and stays for the next call. One that does not answer in time is killed
+        with everything it started, and what it left behind is removed."""
+        proc, events, runtime = self.process, self.events, self.runtime
+        self.last_runtime = runtime
+        try:
+            asked = False
+            if proc is not None and proc.poll() is None and self.writing.acquire(timeout=2):
+                try:
+                    proc.stdin.write(json.dumps({"operation": "stop", "id": number}) + "\n")
+                    proc.stdin.flush()
+                    asked = True
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    self.writing.release()
+            deadline = time.monotonic() + STOP_WAIT
+            while asked and time.monotonic() < deadline:
+                try:
+                    message = events.get(timeout=0.1)
+                except queue.Empty:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                if not isinstance(message, dict) or ("error" in message and "id" not in message):
+                    break                                   # the adapter is gone, or what it says cannot be read
+                if message.get("id") == number and "runtime" in message:
+                    runtime = self.last_runtime = message["runtime"]
+                if message.get("id") == number and message.get("stopped"):
+                    # Its word, and a look of Freehand's own: the process it named is no longer there.
+                    if not alive(runtime):
+                        self.last_stop = "asked"
+                        return
+                    break
+        except BaseException:
+            self.kill()
+            self.last_stop = "killed"
+            raise
+        self.kill()
+        self.last_stop = "killed"
+
+    def signal(self, proc: Any, number: int) -> None:
+        try:
+            if os.name == "nt":
+                proc.kill() if number == signal.SIGKILL else proc.terminate()
+            else:
+                os.killpg(proc.pid, number)
+        except OSError:
+            pass
+
+    def kill(self) -> None:
+        """Stop the adapter and everything it started, in whatever state they are, and remove what they left."""
         proc, self.process = self.process, None
         if proc is None:
             return
+        atexit.unregister(self.close)
         try:
             if proc.poll() is None:
-                if os.name == "nt":
-                    proc.kill()
-                else:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                # Told to terminate, the adapter stops its call and tidies up, and Claude Code leaves in its own way.
+                self.signal(proc, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=LEAVE_WAIT)
+                except subprocess.TimeoutExpired:
+                    pass
+            self.signal(proc, getattr(signal, "SIGKILL", signal.SIGTERM))     # whatever of the group is still there
             proc.wait(timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             pass
+        self.gone = self.confirm(proc)
         for pipe in (proc.stdin, proc.stdout):
-            if pipe:
-                pipe.close()
+            try:
+                if pipe:
+                    pipe.close()
+            except (OSError, ValueError):
+                pass
+        self.sweep()
+
+    def confirm(self, proc: Any) -> bool:
+        """Whether the adapter and every process of its group are gone."""
+        if os.name == "nt":
+            return proc.poll() is not None
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                return proc.poll() is not None
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+
+    def sweep(self) -> list[Any]:
+        """Have a fresh adapter remove the session files a killed one left in Claude Code's directory. Only the ones
+        Freehand's own records name, and only while they are still what was written: docs/claude-agent.md."""
+        try:
+            if not any(pathlib.Path(records_dir()).glob("*.json")):
+                return []
+            python = os.environ.get("FREEHAND_CLAUDE_PYTHON") or sys.executable
+            out = subprocess.run(pylaunch.module_command("freehand.claude_turn", "sweep", python=python),
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                                 timeout=60, env=adapter_env())
+            return list(json.loads(out.stdout.strip().splitlines()[-1]).get("swept") or [])
+        except (OSError, ValueError, IndexError, AttributeError, subprocess.SubprocessError):
+            return []
+
+    def close(self) -> None:
+        """End the adapter. Between calls its input is closed and it leaves by itself. During a call (the person's
+        stop reaches here from another thread) the call is told to stop, which it does in its own thread: Claude Code
+        is asked to leave, and the adapter stays."""
+        if not self.lock.acquire(blocking=False):
+            self.interrupted.set()
+            return
+        try:
+            proc = self.process
+            if proc is None:
+                return
+            try:
+                if proc.poll() is None and proc.stdin:
+                    proc.stdin.close()
+                proc.wait(timeout=LEAVE_WAIT)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+            self.kill()
+        finally:
+            self.lock.release()
+
+
+KINDS = {"five_hour": " (the five-hour window)", "seven_day": " (the weekly limit)",
+         "seven_day_opus": " (the weekly limit for Opus)", "seven_day_sonnet": " (the weekly limit for Sonnet)",
+         "overage": " (extra usage)"}
+
+
+def moment(value: Any) -> float | None:
+    """A time Claude Code gave, as seconds since the epoch: it gives numbers in one place and ISO 8601 in another."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    if not isinstance(value, str):
+        return None
+    try:
+        # Python 3.9 reads neither "Z" nor fractions of other than three or six digits.
+        text = re.sub(r"\.\d+", "", value.strip().replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def full_window(plan: Any) -> tuple[str, float | None] | None:
+    """The plan window Claude Code's usage report shows as used up, with when it resets; None when it shows none.
+    Of several, the one that resets last: until then the plan refuses, or extra usage pays."""
+    windows = plan.get("windows") if isinstance(plan, dict) else None
+    full = [(name, moment(window.get("resets"))) for name, window in (windows or {}).items()
+            if isinstance(window, dict) and isinstance(window.get("used"), (int, float)) and window["used"] >= 100]
+    if not full:
+        return None
+    return max(full, key=lambda item: float("inf") if item[1] is None else item[1])
+
+
+def at(resets: Any) -> str:
+    when = moment(resets)
+    return time.strftime(" at %H:%M on %Y-%m-%d", time.localtime(when)) if when else ""
+
+
+def plan_limit(plan: Any, status: Any = None) -> str | None:
+    """What to tell the person when the plan refused the request: Claude Code said so on its stream, or the service
+    answered 429 while Claude Code's usage report shows a window used up. None when neither is so."""
+    if not isinstance(plan, dict):
+        return None
+    full = full_window(plan)
+    if plan.get("status") == "rejected":
+        kind, resets = KINDS.get(str(plan.get("rateLimitType")), ""), plan.get("resetsAt")
+    elif status == 429 and full:
+        kind, resets = KINDS.get(full[0], ""), full[1]
+    else:
+        return None
+    when = at(resets)
+    return PLAN_LIMIT.format(kind=kind, when="; Claude Code says it resets" + when if when else "")
+
+
+def models(cfg: Any, timeout: float = 60) -> dict[str, Any]:
+    """The models Claude Code itself offers the account it is signed in with, as its own start-up message lists them:
+    no model request is made, and nothing is added to what it says. For the sign-in only; with a key, Anthropic's API
+    lists the models."""
+    if route(cfg) != SIGN_IN:
+        raise ClaudeTurnError("Claude Code lists its models for its own sign-in only.")
+    if os.environ.get(SIGN_IN_SWITCH) != "1":
+        raise ClaudeTurnError(SIGN_IN_OFF)
+    bridge = Bridge()
+    try:
+        return bridge.request("models", {"sign_in": True, "workdir": cfg.get("workdir"),
+                                         "claude_config_dir": os.environ.get("CLAUDE_CONFIG_DIR") or None},
+                              timeout=timeout)
+    finally:
+        bridge.close()
 
 
 def results_last(messages: list[dict[str, Any]]) -> bool:
@@ -188,6 +469,11 @@ class ClaudeTurn(providers.Anthropic):
 
     def __init__(self) -> None:
         self.bridge: Any = None
+        self.plan: dict[str, Any] = {}           # the plan's state as Claude Code last reported it (sign-in only)
+        self.extra_usage = False                 # the last reply was billed beyond the plan
+        self.extra_usage_until: Any = None       # when Claude Code said that plan window ends, if it said
+        self.extra_usage_next: Any = None        # the full window after which extra usage would pay, with its reset
+        self.warned: set[str] = set()            # Claude Code versions already said to be unverified
 
     def close(self) -> None:
         if self.bridge is not None:
@@ -200,11 +486,12 @@ class ClaudeTurn(providers.Anthropic):
         unsupported = [name for name in ("request_extra", "gateway", "accounts") if cfg.get(name)]
         if "tool_choice" in params:
             unsupported.append("parallel_tool_calls")
-        if cfg.get("auth") not in (None, "auto", "api_key"):
+        named = cfg.get("provider") == providers.CLAUDE_AGENT
+        if cfg.get("auth") not in (None, "auto", "api_key") + ((SIGN_IN_AUTH,) if named else ()):
             unsupported.append("auth")
         if unsupported:
             raise providers.HTTPStatusError(400, "Claude Code has no way to apply these settings, so they cannot be "
-                                            "used with claude_agent: " + ", ".join(unsupported) + ".")
+                                            "used with the claude-agent provider: " + ", ".join(unsupported) + ".")
         # Claude Code takes no mid-conversation system message from a transcript; such a note goes as user text, as
         # it does for every model that takes none.
         messages = [dict(m, role="user") if m.get("role") == "system" else m for m in params["messages"]]
@@ -219,18 +506,27 @@ class ClaudeTurn(providers.Anthropic):
     def connection(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         """Who signs the request and where it goes. One route or the other, by the setting alone: a route that cannot
         be used is an error, never a reason to take the other one."""
-        route = agent.cfg.get("claude_agent")
+        chosen = route(agent.cfg)
         base = str(agent.cfg.get("api_base") or self.api_base).rstrip("/")
-        if route == SIGN_IN:
+        if chosen == SIGN_IN:
             if os.environ.get(SIGN_IN_SWITCH) != "1":
                 raise providers.HTTPStatusError(400, SIGN_IN_OFF)
             if base != self.api_base:
                 raise providers.HTTPStatusError(400, SIGN_IN_ADDRESS)
+            if self.extra_usage and os.environ.get(EXTRA_USAGE_SWITCH) != "1":
+                ends = self.extra_usage_until
+                if not isinstance(ends, (int, float)) or time.time() < ends:
+                    raise providers.HTTPStatusError(400, EXTRA_USAGE_STOP)
+                self.extra_usage = False             # the window it was billed beyond has ended
+            if self.extra_usage_next and os.environ.get(EXTRA_USAGE_SWITCH) != "1":
+                name, ends = self.extra_usage_next
+                if ends is None or time.time() < ends:
+                    when = at(ends)
+                    raise providers.HTTPStatusError(400, EXTRA_USAGE_NEXT.format(kind=KINDS.get(name, ""), when=when))
+                self.extra_usage_next = None         # that window has ended
             # No key and no address. The directory is the person's own Claude Code's, where its sign-in is: only the
             # name their shell gives it is passed on, and Claude Code finds the rest itself.
             return {"sign_in": True, "claude_config_dir": os.environ.get("CLAUDE_CONFIG_DIR") or None}
-        if route is not True:
-            raise providers.HTTPStatusError(400, UNKNOWN_ROUTE.format(value=route))
         if not token or kind != "api_key":
             # Freehand's own words about where a key comes from follow this in what the person reads.
             env = providers.key_env(agent.cfg, self)
@@ -254,11 +550,24 @@ class ClaudeTurn(providers.Anthropic):
             if message.get("event"):
                 agent._response_started = True
                 agent._on_stream(message["event"], message.get("data") or {})
+            elif message.get("swept"):
+                found = [entry for entry in message["swept"] if isinstance(entry, dict)]
+                removed = sum(1 for entry in found if entry.get("removed"))
+                kept = sum(1 for entry in found if not entry.get("removed") and entry.get("why") != ALREADY_GONE)
+                for count, said in ((removed, SWEPT), (kept, KEPT)):
+                    if count:
+                        agent.log(said.format(count=count))
         try:
             data = self.bridge.request("call", {**body, **connection}, timeout=providers.response_timeout(agent),
                                        notify=notify, check=agent._check_cancel)
         except ClaudeTurnError as exc:
             agent._check_cancel()
+            if connection.get("sign_in") and getattr(exc, "plan", None):
+                self.plan = exc.plan                 # what Claude Code knew of the plan when it failed
+            limit = plan_limit(getattr(exc, "plan", None), exc.status)
+            if limit and connection.get("sign_in"):
+                # The plan's limit is no passing fault: trying again sends the same request to the same refusal.
+                raise providers.HTTPStatusError(400, limit) from None
             if exc.status == 401 and connection.get("sign_in"):
                 # Freehand's words for a 401 are about an API key, and there is none on this route.
                 raise providers.HTTPStatusError(400, SIGN_IN_REFUSED.format(detail=str(exc))) from None
@@ -269,8 +578,20 @@ class ClaudeTurn(providers.Anthropic):
         finally:
             agent._resp = None
         plan = data.get("plan") or {}
-        if plan.get("isUsingOverage") or plan.get("overageInUse") or plan.get("rateLimitType") == "overage":
-            agent.log(EXTRA_USAGE)      # the account's own setting, and not Freehand's to stop: but never unsaid
+        self.plan = plan
+        self.extra_usage = bool(plan.get("isUsingOverage") or plan.get("overageInUse")
+                                or plan.get("rateLimitType") == "overage")
+        if self.extra_usage:
+            # The account's own setting, and not Freehand's to turn off: said at once, and nothing follows it unasked.
+            self.extra_usage_until = plan.get("resetsAt")
+            agent.log(EXTRA_USAGE)
+        # Before the next request and not after it: with the limit reached and extra usage on, that request is the
+        # one extra usage would pay for. With extra usage off the plan refuses it, which costs nothing.
+        self.extra_usage_next = full_window(plan) if plan.get("extraUsageEnabled") is True else None
+        version = str(data.get("runtime_version") or "")
+        if data.get("runtime_tested") is False and version not in self.warned:
+            self.warned.add(version)
+            agent.log(UNTESTED.format(version=version or "of an unknown version"))
         stop = data.get("stop_reason")
         details = {"reason": stop}
         return {"output": data.get("content") or [], "model": data.get("model"), "stop_reason": stop,

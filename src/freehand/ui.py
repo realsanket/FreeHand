@@ -187,7 +187,7 @@ def cost_text(agent: Agent, long: bool = True) -> str:
     m = agent.meta
     if not m.get("cost_known", True) or not m["input_tokens"]:
         return ""
-    if m.get("auth") == "chatgpt":
+    if m.get("auth") in PLAN_AUTH:
         return f"≈${m['cost_usd']:.2f}" + (" at API prices" if long else "")
     return f"${m['cost_usd']:.2f}"
 
@@ -225,12 +225,16 @@ def key_text(env: str) -> str:
         env and providers.api_key(env) else ""
 
 
-PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot")      # subscriptions: paid by the month, not by the token
+CLAUDE_CODE_SIGN_IN = "Claude Code sign-in"
+# subscriptions: paid by the month, not by the token
+PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot", CLAUDE_CODE_SIGN_IN)
+PLAN_AUTH = ("chatgpt", "claude_code")                  # the credentials of a plan: a cost is an estimate, not a bill
 
 
 def service_text(cfg: dict[str, Any], kind: str = "") -> str:
     """The service a session's requests go to, in a few words for the sidebar: whose plan or key is being used.
     *kind* is the credential its last call was signed with, when it has made one."""
+    cfg = providers.migrated(cfg)
     provider = str(cfg.get("provider") or "openai-responses")
     base = str(cfg.get("api_base") or "").rstrip("/")
     try:
@@ -239,12 +243,16 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
         own = ""
     if provider == providers.COPILOT:
         return "GitHub Copilot"
+    if provider == providers.CLAUDE_AGENT and cfg.get("auth") == "claude_code":
+        return CLAUDE_CODE_SIGN_IN
     if base and own and base != own:
         # a server of the person's own is one service whichever API it is spoken to in: a gateway that serves GPT
         # and Claude is not three
         return urlparse_host(base)
     if provider == "anthropic":
         return "Anthropic API"
+    if provider == providers.CLAUDE_AGENT:
+        return "Anthropic API (Claude Code)"
     if provider == "openai-chat":
         for spec in session.SERVICES.values():
             if spec["provider"] == provider and str(spec.get("api_base") or "").rstrip("/") == base:
@@ -253,6 +261,40 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
     if kind == "chatgpt" or (not kind and plan_signs(cfg)):
         return "ChatGPT plan"
     return "OpenAI API"
+
+
+PLAN_WINDOWS = {"five_hour": "five-hour window", "seven_day": "week", "seven_day_opus": "week of Opus",
+                "seven_day_sonnet": "week of Sonnet"}
+
+
+def plan_state_text(agent: Agent) -> str:
+    """The Claude plan's state as Claude Code reported it with this session's last reply, in a line; "" when it has
+    reported none (an API key, or no reply yet). Nothing is worked out or filled in: a field it left out is left out."""
+    plan = getattr(getattr(agent.provider, "_claude_agent", None), "plan", None) or {}
+    if not plan:
+        return ""
+    parts = [f"status {plan['status']}"] if plan.get("status") else []
+    if plan.get("rateLimitType"):
+        parts.append(f"window {plan['rateLimitType']}")
+    if isinstance(plan.get("utilization"), (int, float)):
+        parts.append(f"{100 * plan['utilization']:.0f}% used")
+    if isinstance(plan.get("resetsAt"), (int, float)):
+        parts.append("resets " + time.strftime("%Y-%m-%d %H:%M", time.localtime(plan["resetsAt"])))
+    from freehand.runtime import claude_turn
+    windows = plan.get("windows") if isinstance(plan.get("windows"), dict) else {}
+    for name, label in PLAN_WINDOWS.items():
+        window = windows.get(name)
+        if isinstance(window, dict) and isinstance(window.get("used"), (int, float)):
+            resets = claude_turn.moment(window.get("resets"))
+            parts.append(f"{label} {window['used']:.0f}% used" + (
+                time.strftime(", resets %Y-%m-%d %H:%M", time.localtime(resets)) if resets else ""))
+    if plan.get("isUsingOverage") or plan.get("overageInUse"):
+        parts.append("billed as extra usage")
+    elif isinstance(plan.get("extraUsageEnabled"), bool):
+        parts.append("extra usage on" if plan["extraUsageEnabled"] else "extra usage off")
+    elif plan.get("overageStatus"):
+        parts.append(f"extra usage {plan['overageStatus']}")
+    return "Claude plan, as Claude Code last reported it: " + " · ".join(parts) if parts else ""
 
 
 NAME_A_KEY = "--api-key-env names one"     # ends what plan_text says of another address that is sent no key
@@ -268,10 +310,13 @@ def plan_text(agent: Agent) -> str:
     via = f" via {urlparse_host(base)}" if base and own and base != own else ""
     # The provider's own key is not sent to another address, so "set OPENAI_API_KEY" would not help there.
     unnamed = f"no API key{via}: {NAME_A_KEY}" if via and not env else ""
-    if provider == "anthropic":
+    if provider == providers.CLAUDE_AGENT and agent.cfg.get("auth") == "claude_code":
+        return "Using Claude Code's own sign-in (official runtime; not a route Freehand offers)"
+    if providers.format_of(provider) == "anthropic":
+        name = "Anthropic API" + (" through Claude Code" if provider == providers.CLAUDE_AGENT else "")
         key = key_text(env)
-        return (f"Anthropic API{via} · {key}" if key else f"Anthropic API · {unnamed}" if unnamed
-                else "Anthropic API · no key: freehand login anthropic")
+        return (f"{name}{via} · {key}" if key else f"{name} · {unnamed}" if unnamed
+                else f"{name} · no key: freehand login anthropic")
     if provider == providers.COPILOT:
         return "Using GitHub Copilot subscription (official SDK)"
     if provider == "openai-chat":
@@ -1262,7 +1307,7 @@ def said_item(provider: str, text: str) -> dict[str, Any] | None:
         return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
     if provider == providers.CHAT:
         return {"role": "assistant", "content": text}
-    if provider == providers.ANTHROPIC:
+    if providers.format_of(provider) == providers.ANTHROPIC:
         return {"role": "assistant", "content": [{"type": "text", "text": text}]}
     return None
 
@@ -2586,6 +2631,9 @@ class Interactive:
                      f"out {m['output_tokens']:,}{cost}")
             if m.get("auth") == "chatgpt":           # the plan's limits are ChatGPT's to show
                 self.say(f"Your ChatGPT plan's usage: {auth.USAGE_URL}", "dim")
+            plan = plan_state_text(self.agent)
+            if plan:                                 # what Claude Code said with its last reply, and no more
+                self.say(plan, "dim")
         elif cmd == "/login":
             self.login()
         elif cmd == "/logout":
@@ -3160,6 +3208,13 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         result = copilot.invoke("models")
         copilot.remember(result["status"])
         return [m["slug"] for m in result["models"]]
+    if provider == providers.CLAUDE_AGENT and cfg.get("auth") == "claude_code":
+        # What Claude Code itself says the signed-in account has; nothing is added to it, and no key is used.
+        from freehand.runtime import claude_turn
+        try:
+            return [m["id"] for m in claude_turn.models(cfg).get("models") or []]
+        except (claude_turn.ClaudeTurnError, providers.HTTPStatusError) as exc:
+            raise connections.DiscoveryGuidance(str(getattr(exc, "body", None) or exc)) from None
     gw = cfg.get("gateway")
     if gw:                                           # every model the gateway serves, whichever API it takes
         return [m["slug"] for m in auth.list_models(providers.api_key(str(gw.get("api_key_env") or "")),
@@ -3175,7 +3230,7 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         models = session.refresh_models(token, cfg["api_base"], timeout=5)
         return [m["slug"] for m in models if m.get("visibility", "list") == "list" and m.get("slug")]
     key = None if cfg.get("auth") == "none" else providers.api_key(str(cfg.get("api_key_env") or ""))
-    if provider == "anthropic":
+    if providers.format_of(provider) == "anthropic":
         if not key:
             raise connections.DiscoveryGuidance("No Anthropic API key: `freehand login anthropic` saves one "
                                                 f"(or set ${cfg.get('api_key_env')}).")
