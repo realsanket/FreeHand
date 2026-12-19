@@ -51,29 +51,37 @@ SIGN_IN_REFUSED = ("Anthropic did not accept Claude Code's sign-in (HTTP 401): {
                    "`claude auth login`. No API key is used in its place.")
 EXTRA_USAGE = ("Claude Code reports that this reply was billed as extra usage on the Claude account, beyond the "
                "plan's limit.")
-EXTRA_USAGE_STOP = ("The last reply was billed as extra usage on the Claude account, beyond the plan's limit, so "
-                    "Freehand sends nothing more until that limit resets. Extra usage is the account's own setting "
-                    "(`/usage-credits` in Claude Code); no setting of a single run turns it off. To go on at that "
-                    "price, set " + EXTRA_USAGE_SWITCH + "=1.")
+EXTRA_USAGE_STOP = ("A reply was billed as extra usage on the Claude account, beyond the plan's limit{kind}, so "
+                    "Freehand sends nothing more that this limit counts until it resets. Extra usage is the "
+                    "account's own setting (`/usage-credits` in Claude Code); no setting of a single run turns it "
+                    "off. To go on at that price, set " + EXTRA_USAGE_SWITCH + "=1.")
 EXTRA_USAGE_NEXT = ("Claude Code reports that the Claude plan's limit is reached{kind} and that extra usage is turned "
                     "on for the account, so the next request would be billed as extra usage. Freehand sends nothing "
-                    "more until that limit resets{when}. Extra usage is the account's own setting (`/usage-credits` "
-                    "in Claude Code); no setting of a single run turns it off. To go on at that price, set "
-                    + EXTRA_USAGE_SWITCH + "=1.")
+                    "more that this limit counts until it resets{when}. Extra usage is the account's own setting "
+                    "(`/usage-credits` in Claude Code); no setting of a single run turns it off. To go on at that "
+                    "price, set " + EXTRA_USAGE_SWITCH + "=1.")
 PLAN_LIMIT = ("The Claude plan's limit is reached{kind}{when}. Claude Code sent nothing more, and Freehand does not "
               "try again or use an API key in its place.")
-UNTESTED = ("Claude Code {version} is not a version Freehand's one-request checks have been run against (see "
-            "docs/claude-agent.md). Each reply is still checked.")
+UNTESTED_SWITCH = "FREEHAND_CLAUDE_UNTESTED_VERSION"
+UNTESTED = ("Claude Code {version} is used on your approval (" + UNTESTED_SWITCH + "): Freehand's one-request checks "
+            "have not been run against that version (see docs/claude-agent.md). Each reply is still checked.")
+BAD_APPROVAL = (UNTESTED_SWITCH + " names the one Claude Code version it approves, exactly, such as 2.1.360; "
+                "{value!r} is not a version, so nothing was sent.")
 SWEPT = ("Removed {count} Claude Code session file(s) that a Freehand which was stopped without warning had left in "
          "Claude Code's directory.")
 KEPT = ("Left {count} Claude Code session file(s) of an earlier Freehand where they are: they were changed or "
         "continued after Freehand wrote them, so they are no longer Freehand's to remove.")
+STOPPED = ("Stopped {count} Claude Code process(es) that a Freehand which was stopped without warning had left "
+           "running.")
+STILL_RUNNING = ("{count} Claude Code process(es) of an earlier Freehand could not be stopped; the session file of "
+                 "each stays where it is until one can.")
 UNKNOWN_ROUTE = 'claude_agent is true (an Anthropic API key) or "sign_in"; {value!r} is neither, so nothing was sent.'
 UNKNOWN_AUTH = ('With the claude-agent provider, auth is "api_key" (an Anthropic API key, the default) or '
                 '"claude_code"; {value!r} is neither, so nothing was sent.')
 TWO_ROUTES = ("The settings name two different credentials for Claude Code (auth {auth!r} and claude_agent "
               "{legacy!r}), so nothing was sent. Remove claude_agent.")
 ALREADY_GONE = "it was already gone"         # the SDK's word for a record whose file is not there any more
+RUNNING = "its Claude Code is still running" # and for one whose Claude Code it could not stop
 STOP_WAIT = 10.0     # seconds an adapter gets to stop Claude Code and tidy up when asked, before both are killed
 LEAVE_WAIT = 3.0     # seconds it gets to leave by itself once its input ends or it is told to terminate
 # What would choose Claude Code's sign-in, endpoint or settings for it. Freehand names those itself, for each request.
@@ -107,6 +115,18 @@ def records_dir() -> str:
     """Freehand's own folder for the records of the session files it has Claude Code read. A call removes its file
     when it ends; one whose process was killed is found again by its record and removed then."""
     return str(auth.home() / "claude-agent-records")
+
+
+def approved_version() -> str | None:
+    """The one Claude Code version the person approved although Freehand's one-request checks were not run against
+    it. An exact version and nothing wider: an approval of "any" would not be an approval of what is installed when
+    Claude Code next updates itself. A value that is not a version is refused, not read as yes or no."""
+    value = os.environ.get(UNTESTED_SWITCH)
+    if not value:
+        return None
+    if not re.fullmatch(r"\d+(\.\d+)+[\w.+-]*", value):
+        raise ClaudeTurnError(BAD_APPROVAL.format(value=value))
+    return value
 
 
 def route(cfg: Any) -> str:
@@ -386,9 +406,83 @@ class Bridge:
             self.lock.release()
 
 
+def swept_notes(swept: Any) -> list[str]:
+    """What a sweep did, in words for the person: their own Claude Code directory is where it happened."""
+    found = [entry for entry in swept or [] if isinstance(entry, dict)]
+    left = [entry for entry in found if not entry.get("removed") and entry.get("why") != ALREADY_GONE]
+    counts = ((sum(1 for entry in found if entry.get("stopped")), STOPPED),
+              (sum(1 for entry in found if entry.get("removed")), SWEPT),
+              (sum(1 for entry in left if entry.get("why") == RUNNING), STILL_RUNNING),
+              (sum(1 for entry in left if entry.get("why") != RUNNING), KEPT))
+    return [said.format(count=count) for count, said in counts if count]
+
+
+TIDIED = False       # whether this process has looked for what an earlier Freehand left behind
+
+
+def tidy(log: Callable[[str], Any] | None = None) -> Any:
+    """Once in a process, whichever provider is in use: remove what a Freehand that was killed during a call through
+    Claude Code left behind (a session file in Claude Code's directory, and a Claude Code still at its request).
+    Otherwise that would wait for the next use of this provider, which may never come. Nothing is started, and no
+    folder is made, unless a record of such a file exists. Returns the thread that does it, if one was started."""
+    global TIDIED
+    if TIDIED:
+        return None
+    TIDIED = True
+    try:
+        home = pathlib.Path(os.environ.get("FREEHAND_HOME") or (pathlib.Path.home() / ".freehand"))
+        if not any((home / "claude-agent-records").glob("*.json")):
+            return None
+    except OSError:
+        return None
+
+    def work() -> None:
+        try:
+            for said in swept_notes(Bridge().sweep()):
+                if log:
+                    log(said)
+        except Exception:  # noqa: BLE001  (housekeeping never stops a session)
+            pass
+    thread = threading.Thread(target=work, name="freehand-claude-tidy", daemon=True)
+    thread.start()
+    return thread
+
+
 KINDS = {"five_hour": " (the five-hour window)", "seven_day": " (the weekly limit)",
          "seven_day_opus": " (the weekly limit for Opus)", "seven_day_sonnet": " (the weekly limit for Sonnet)",
          "overage": " (extra usage)"}
+# The windows that count one family of models only, by the family their name carries. Every other window counts every
+# model, and so does a name Claude Code may add later: nothing is assumed to be free of a limit.
+FAMILIES = {"seven_day_opus": "Opus", "seven_day_sonnet": "Sonnet"}
+ROW = "model:"       # before the name of a limit Claude Code keeps for one model, as in "model:Fable"
+
+
+def kind(name: Any) -> str:
+    """A limit's name, in words where Freehand knows them and as Claude Code gave it otherwise."""
+    name = "" if name is None else str(name)
+    if name.startswith(ROW):
+        return f" (the limit for {name[len(ROW):]})"
+    plain = re.sub(r"[^A-Za-z0-9_ .-]", "", name)[:40]
+    return KINDS.get(name) or (f" ({plain})" if plain else "")
+
+
+def names(label: Any, model: Any) -> bool:
+    """Whether a limit Claude Code keeps for some models only counts a request to this model. The label is Claude
+    Code's own: the family in a window's name ("Opus") or the name it shows for one model ("Fable"). Every word and
+    number of it has to be in the model's identifier, as often as the label has it: "Opus" names claude-opus-5-5,
+    and "Opus 5.5" names neither claude-opus-4-1 nor claude-opus-5-0. When either says nothing that can be compared,
+    the limit is taken to count the request."""
+    have = re.findall(r"[a-z]+|\d+", str(model or "").lower())
+    want = [word for word in re.findall(r"[a-z]+|\d+", str(label or "").lower()) if word != "claude"]
+    return not have or not want or all(have.count(word) >= want.count(word) for word in set(want))
+
+
+def counts(name: Any, model: Any) -> bool:
+    """Whether the limit of this name counts a request to this model."""
+    name = "" if name is None else str(name)
+    if name.startswith(ROW):
+        return names(name[len(ROW):], model)
+    return names(FAMILIES[name], model) if name in FAMILIES else True
 
 
 def moment(value: Any) -> float | None:
@@ -408,12 +502,20 @@ def moment(value: Any) -> float | None:
     return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
 
 
-def full_window(plan: Any) -> tuple[str, float | None] | None:
-    """The plan window Claude Code's usage report shows as used up, with when it resets; None when it shows none.
-    Of several, the one that resets last: until then the plan refuses, or extra usage pays."""
-    windows = plan.get("windows") if isinstance(plan, dict) else None
-    full = [(name, moment(window.get("resets"))) for name, window in (windows or {}).items()
-            if isinstance(window, dict) and isinstance(window.get("used"), (int, float)) and window["used"] >= 100]
+def full_window(plan: Any, model: Any = None) -> tuple[str, float | None] | None:
+    """The limit that counts a request to this model and that Claude Code's usage report shows as used up, with when
+    it resets; None when it shows none. A limit for other models is not one: a full week of Opus refuses nothing to
+    Haiku. Of several, the one that resets last: until then the plan refuses, or extra usage pays. With no model
+    named, every limit is taken to count."""
+    if not isinstance(plan, dict):
+        return None
+    windows = plan.get("windows") if isinstance(plan.get("windows"), dict) else {}
+    rows = plan.get("models") if isinstance(plan.get("models"), list) else []
+    seen = list(windows.items()) + [(ROW + row["name"], row) for row in rows
+                                    if isinstance(row, dict) and isinstance(row.get("name"), str)]
+    full = [(name, moment(window.get("resets"))) for name, window in seen
+            if isinstance(window, dict) and isinstance(window.get("used"), (int, float))
+            and not isinstance(window["used"], bool) and window["used"] >= 100 and counts(name, model)]
     if not full:
         return None
     return max(full, key=lambda item: float("inf") if item[1] is None else item[1])
@@ -424,20 +526,24 @@ def at(resets: Any) -> str:
     return time.strftime(" at %H:%M on %Y-%m-%d", time.localtime(when)) if when else ""
 
 
-def plan_limit(plan: Any, status: Any = None) -> str | None:
+def plan_limit(plan: Any, status: Any = None, model: Any = None) -> str | None:
     """What to tell the person when the plan refused the request: Claude Code said so on its stream, or the service
-    answered 429 while Claude Code's usage report shows a window used up. None when neither is so."""
+    answered 429 while Claude Code's usage report shows a limit that counts this model used up. None when neither is
+    so: a 429 beside a full limit for other models is an ordinary 429."""
     if not isinstance(plan, dict):
         return None
-    full = full_window(plan)
+    full = full_window(plan, model)
     if plan.get("status") == "rejected":
-        kind, resets = KINDS.get(str(plan.get("rateLimitType")), ""), plan.get("resetsAt")
+        # Its own word about this very request; the report says which limit only when the stream does not.
+        said, resets = plan.get("rateLimitType"), plan.get("resetsAt")
+        if said is None and full:
+            said, resets = full
     elif status == 429 and full:
-        kind, resets = KINDS.get(full[0], ""), full[1]
+        said, resets = full
     else:
         return None
     when = at(resets)
-    return PLAN_LIMIT.format(kind=kind, when="; Claude Code says it resets" + when if when else "")
+    return PLAN_LIMIT.format(kind=kind(said), when="; Claude Code says it resets" + when if when else "")
 
 
 def models(cfg: Any, timeout: float = 60) -> dict[str, Any]:
@@ -451,7 +557,8 @@ def models(cfg: Any, timeout: float = 60) -> dict[str, Any]:
     bridge = Bridge()
     try:
         return bridge.request("models", {"sign_in": True, "workdir": cfg.get("workdir"),
-                                         "claude_config_dir": os.environ.get("CLAUDE_CONFIG_DIR") or None},
+                                         "claude_config_dir": os.environ.get("CLAUDE_CONFIG_DIR") or None,
+                                         "approved_version": approved_version()},
                               timeout=timeout)
     finally:
         bridge.close()
@@ -470,10 +577,12 @@ class ClaudeTurn(providers.Anthropic):
     def __init__(self) -> None:
         self.bridge: Any = None
         self.plan: dict[str, Any] = {}           # the plan's state as Claude Code last reported it (sign-in only)
-        self.extra_usage = False                 # the last reply was billed beyond the plan
+        self.extra_usage = False                 # a reply was billed beyond the plan
         self.extra_usage_until: Any = None       # when Claude Code said that plan window ends, if it said
-        self.extra_usage_next: Any = None        # the full window after which extra usage would pay, with its reset
-        self.warned: set[str] = set()            # Claude Code versions already said to be unverified
+        self.extra_usage_limit: Any = None       # which limit that was, as Claude Code named it, if it named one
+        self.extra_usage_model: Any = None       # and the model that reply was asked of
+        self.reported: dict[str, Any] = {}       # its last usage report: how full each limit is, extra usage on or off
+        self.warned: set[str] = set()            # approved, untested Claude Code versions already said to be in use
 
     def close(self) -> None:
         if self.bridge is not None:
@@ -508,32 +617,49 @@ class ClaudeTurn(providers.Anthropic):
         be used is an error, never a reason to take the other one."""
         chosen = route(agent.cfg)
         base = str(agent.cfg.get("api_base") or self.api_base).rstrip("/")
+        try:
+            # The adapter compares it with what the executable says before anything is started.
+            approved = {"approved_version": approved_version()}
+        except ClaudeTurnError as exc:
+            raise providers.HTTPStatusError(400, str(exc)) from None
         if chosen == SIGN_IN:
             if os.environ.get(SIGN_IN_SWITCH) != "1":
                 raise providers.HTTPStatusError(400, SIGN_IN_OFF)
             if base != self.api_base:
                 raise providers.HTTPStatusError(400, SIGN_IN_ADDRESS)
-            if self.extra_usage and os.environ.get(EXTRA_USAGE_SWITCH) != "1":
-                ends = self.extra_usage_until
-                if not isinstance(ends, (int, float)) or time.time() < ends:
-                    raise providers.HTTPStatusError(400, EXTRA_USAGE_STOP)
-                self.extra_usage = False             # the window it was billed beyond has ended
-            if self.extra_usage_next and os.environ.get(EXTRA_USAGE_SWITCH) != "1":
-                name, ends = self.extra_usage_next
-                if ends is None or time.time() < ends:
-                    when = at(ends)
-                    raise providers.HTTPStatusError(400, EXTRA_USAGE_NEXT.format(kind=KINDS.get(name, ""), when=when))
-                self.extra_usage_next = None         # that window has ended
+            held = self.held(agent.cfg.get("model"))
+            if held and os.environ.get(EXTRA_USAGE_SWITCH) != "1":
+                raise providers.HTTPStatusError(400, held)
             # No key and no address. The directory is the person's own Claude Code's, where its sign-in is: only the
             # name their shell gives it is passed on, and Claude Code finds the rest itself.
-            return {"sign_in": True, "claude_config_dir": os.environ.get("CLAUDE_CONFIG_DIR") or None}
+            return {"sign_in": True, "claude_config_dir": os.environ.get("CLAUDE_CONFIG_DIR") or None, **approved}
         if not token or kind != "api_key":
             # Freehand's own words about where a key comes from follow this in what the person reads.
             env = providers.key_env(agent.cfg, self)
             message = (f"No key was found in {env}. " if env else "") + NO_SIGN_IN
             raise providers.HTTPStatusError(401, json.dumps({"error": {"type": "authentication_error",
                                                                        "message": message}}))
-        return {"key": token, "api_base": None if base == self.api_base else base, "config_dir": config_dir()}
+        return {"key": token, "api_base": None if base == self.api_base else base, "config_dir": config_dir(),
+                **approved}
+
+    def held(self, model: Any) -> str | None:
+        """Why a request to this model is not sent without the person's word: extra usage paid for a reply, or would
+        pay for the next one. Only a limit that counts this model holds it: with the week of Opus used up, a request
+        to another model is the plan's as before."""
+        if self.extra_usage:
+            ends = self.extra_usage_until
+            if isinstance(ends, (int, float)) and not isinstance(ends, bool) and time.time() >= ends:
+                self.extra_usage = False             # the window it was billed beyond has ended
+            elif model == self.extra_usage_model or counts(self.extra_usage_limit, model):
+                named = self.extra_usage_limit if self.extra_usage_limit in FAMILIES else None
+                return EXTRA_USAGE_STOP.format(kind=kind(named))
+        if self.reported.get("extraUsageEnabled") is True or self.reported.get("overageEnabled") is True:
+            # Before the request and not after it: with the limit reached and extra usage on, this request is the one
+            # extra usage would pay for. With extra usage off the plan refuses it, which costs nothing.
+            full = full_window(self.reported, model)
+            if full and (full[1] is None or time.time() < full[1]):
+                return EXTRA_USAGE_NEXT.format(kind=kind(full[0]), when=at(full[1]))
+        return None
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         body = self.body(agent)
@@ -551,12 +677,8 @@ class ClaudeTurn(providers.Anthropic):
                 agent._response_started = True
                 agent._on_stream(message["event"], message.get("data") or {})
             elif message.get("swept"):
-                found = [entry for entry in message["swept"] if isinstance(entry, dict)]
-                removed = sum(1 for entry in found if entry.get("removed"))
-                kept = sum(1 for entry in found if not entry.get("removed") and entry.get("why") != ALREADY_GONE)
-                for count, said in ((removed, SWEPT), (kept, KEPT)):
-                    if count:
-                        agent.log(said.format(count=count))
+                for said in swept_notes(message["swept"]):
+                    agent.log(said)
         try:
             data = self.bridge.request("call", {**body, **connection}, timeout=providers.response_timeout(agent),
                                        notify=notify, check=agent._check_cancel)
@@ -564,7 +686,9 @@ class ClaudeTurn(providers.Anthropic):
             agent._check_cancel()
             if connection.get("sign_in") and getattr(exc, "plan", None):
                 self.plan = exc.plan                 # what Claude Code knew of the plan when it failed
-            limit = plan_limit(getattr(exc, "plan", None), exc.status)
+                if any(name in exc.plan for name in ("windows", "models", "extraUsageEnabled")):
+                    self.reported = exc.plan         # a newer usage report; an error without one unsays nothing
+            limit = plan_limit(getattr(exc, "plan", None), exc.status, body.get("model"))
             if limit and connection.get("sign_in"):
                 # The plan's limit is no passing fault: trying again sends the same request to the same refusal.
                 raise providers.HTTPStatusError(400, limit) from None
@@ -578,20 +702,22 @@ class ClaudeTurn(providers.Anthropic):
         finally:
             agent._resp = None
         plan = data.get("plan") or {}
-        self.plan = plan
-        self.extra_usage = bool(plan.get("isUsingOverage") or plan.get("overageInUse")
-                                or plan.get("rateLimitType") == "overage")
-        if self.extra_usage:
-            # The account's own setting, and not Freehand's to turn off: said at once, and nothing follows it unasked.
-            self.extra_usage_until = plan.get("resetsAt")
+        self.plan = self.reported = plan
+        if plan.get("isUsingOverage") or plan.get("overageInUse") or plan.get("rateLimitType") == "overage":
+            # The account's own setting, and not Freehand's to turn off: said at once, and nothing that the same
+            # limit counts follows it unasked.
+            self.extra_usage, self.extra_usage_until = True, plan.get("resetsAt")
+            self.extra_usage_limit, self.extra_usage_model = plan.get("rateLimitType"), body.get("model")
             agent.log(EXTRA_USAGE)
-        # Before the next request and not after it: with the limit reached and extra usage on, that request is the
-        # one extra usage would pay for. With extra usage off the plan refuses it, which costs nothing.
-        self.extra_usage_next = full_window(plan) if plan.get("extraUsageEnabled") is True else None
+        elif body.get("model") == self.extra_usage_model or counts(self.extra_usage_limit, body.get("model")):
+            # A reply that limit counts, within the plan again. One to another model says nothing about it.
+            self.extra_usage = False
         version = str(data.get("runtime_version") or "")
         if data.get("runtime_tested") is False and version not in self.warned:
+            # The adapter let it answer because the person approved this very version: said once, so that a session's
+            # log shows which replies came from a Claude Code the checks were not run against.
             self.warned.add(version)
-            agent.log(UNTESTED.format(version=version or "of an unknown version"))
+            agent.log(UNTESTED.format(version=version))
         stop = data.get("stop_reason")
         details = {"reason": stop}
         return {"output": data.get("content") or [], "model": data.get("model"), "stop_reason": stop,

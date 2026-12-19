@@ -26,19 +26,24 @@ import sys
 import threading
 from typing import Any, Callable
 
-from freehand.runtime.claude_turn import INSTALL, ClaudeTurnError, records_dir
+from freehand.runtime.claude_turn import INSTALL, UNTESTED_SWITCH, ClaudeTurnError, records_dir
 
 SERVER = "freehand"            # names the in-process server that declares Freehand's tools; not part of their names
+STATUS_TIMEOUT = 30.0     # seconds `claude auth status` gets to answer
 STOP_TIMEOUT = 2.0             # seconds Claude Code gets to leave by itself when a call is stopped, before it is killed
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 NO_CLI = ("The claude executable was not found. Install Claude Code, or name the executable with "
           "FREEHAND_CLAUDE_CLI.")
+# Claude Code is started once for each reply. None of those starts may fetch a newer executable in the background:
+# the version that answers stays the one the person installed and Freehand asked for (`accepted`).
+NO_UPDATE = {"DISABLE_AUTOUPDATER": "1"}
 # The sign-in route (auth "claude_code"). Claude Code runs in the person's own configuration directory, which is
 # where its sign-in is, so everything else it would take from there or from their account is switched off by name.
 # Settings files, memory files, skills, hooks and MCP servers are already off for every call (single_inference()).
 SIGN_IN_ENV = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS": "1",
                "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION": "false",
-               "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+               "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+               **NO_UPDATE}
 NO_STATUS = "Claude Code did not say how it is signed in (`claude auth status --json`). Nothing was sent."
 NOT_SIGNED_IN = ("Claude Code is not signed in with a Claude subscription (it reports the sign-in method {method!r} "
                  "at {provider!r}). Sign in with `claude auth login`, which Freehand takes no part in. Nothing was "
@@ -49,8 +54,20 @@ WRONG_SIGN_IN = ("Claude Code would sign this request with {source!r}, not with 
                  "key is used in its place.")
 NOT_THE_KEY = ("Claude Code would sign this request with {source!r} and not with the API key Freehand gave it; it "
                "was stopped.")
-OLD_SDK = ("This needs the Claude Agent SDK whose single_inference() keeps session records (session_records): see "
+OLD_SDK = ("This needs a newer Claude Agent SDK than the one installed: its single_inference() has to keep session "
+           "records (session_records) and accept only named Claude Code versions (accepted_versions). See "
            "docs/claude-agent.md.")
+# Freehand's one-request checks are partly what a version was seen to do, so a version they were not run against
+# sends nothing until the person approves that very version.
+UNTESTED = ("Claude Code {version} is not a version Freehand's one-request checks have been run against ({tested}), "
+            "so it was not started and nothing was sent. To use it all the same, set " + UNTESTED_SWITCH
+            + "={version}: that approves this one version, and the next one is asked about again. See "
+            "docs/claude-agent.md.")
+NO_VERSION = ("The claude executable did not say which version it is (`claude --version`), so it was not started "
+              "and nothing was sent. Freehand's one-request checks have been run against {tested}.")
+OTHER_VERSION = ("Claude Code said as it started that it is version {version}, which is neither a version Freehand's "
+                 "one-request checks have been run against ({tested}) nor the one approved. It was stopped, and no "
+                 "reply of it is used.")
 TOLD = 8                       # how many of Claude Code's announcements are kept; a conversation seldom has over two
 
 
@@ -98,7 +115,7 @@ def options(sdk: Any, request: dict) -> Any:
         # The key and the address are Freehand's, and so is the configuration directory: nothing of the person's own
         # Claude Code (settings, sessions, sign-in) is read or written. Only model requests leave the machine.
         env = {"ANTHROPIC_API_KEY": request["key"], "CLAUDE_CONFIG_DIR": request["config_dir"],
-               "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+               "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", **NO_UPDATE,
                "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(int(request["max_tokens"]))}
         if request.get("api_base"):
             env["ANTHROPIC_BASE_URL"] = request["api_base"]
@@ -123,13 +140,26 @@ async def signed_in(cli: str, env: dict) -> None:
     """Have Claude Code say which credential it would use, in the environment the call gets, before anything is sent.
     Only a Claude subscription sign-in at Anthropic's own service passes: a key, a token, a helper script or another
     provider would be a different bill."""
-    def ask() -> Any:
-        return subprocess.run([cli, "auth", "status", "--json"], env={**os.environ, **env}, capture_output=True,
-                              text=True, timeout=30, stdin=subprocess.DEVNULL)
+    status = None
     try:
-        status = json.loads((await asyncio.to_thread(ask)).stdout)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        status = None
+        asked = await asyncio.create_subprocess_exec(
+            cli, "auth", "status", "--json", env={**os.environ, **env}, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        asked = None
+    if asked is not None:
+        try:
+            said, _ = await asyncio.wait_for(asked.communicate(), STATUS_TIMEOUT)
+            status = json.loads(said.decode("utf-8", "replace"))
+        except (OSError, ValueError, asyncio.TimeoutError):
+            status = None
+        finally:
+            # A call that is stopped here leaves no Claude Code behind it either: this one is ended with the call.
+            if asked.returncode is None:
+                with contextlib.suppress(OSError):
+                    asked.kill()
+                with contextlib.suppress(OSError):
+                    await asyncio.shield(asked.wait())
     if not isinstance(status, dict):
         raise ClaudeTurnError(NO_STATUS)
     if not (status.get("loggedIn") is True and status.get("authMethod") == "claude.ai"
@@ -137,6 +167,23 @@ async def signed_in(cli: str, env: dict) -> None:
         # The answer also names the account; only the kind of sign-in is repeated.
         raise ClaudeTurnError(NOT_SIGNED_IN.format(method=str(status.get("authMethod")),
                                                    provider=str(status.get("apiProvider"))))
+
+
+async def accepted(sdk: Any, made: Any, request: dict) -> tuple:
+    """The Claude Code versions that may answer: the ones the SDK's checks were run against, and the one the person
+    approved. The executable is asked which it is before anything else of a call, its sign-in included: another
+    version, or none, is not started at all."""
+    if not hasattr(sdk, "claude_code_version") or (
+            "accepted_versions" not in inspect.signature(sdk.single_inference).parameters):
+        raise ClaudeTurnError(OLD_SDK)
+    tested = tuple(sdk.TESTED_CLAUDE_CODE_VERSIONS)
+    approved = request.get("approved_version")
+    versions = tested + ((approved,) if isinstance(approved, str) and approved else ())
+    installed = await sdk.claude_code_version(made.cli_path, made.env)
+    if installed not in versions:
+        raise ClaudeTurnError((UNTESTED if installed else NO_VERSION).format(version=installed,
+                                                                             tested=", ".join(tested)))
+    return versions
 
 
 def remember(told: list, announcements: Any) -> None:
@@ -164,25 +211,39 @@ def credential(sdk: Any, request: dict) -> Callable[[dict], None]:
 WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
 
 
+def used_of(window: Any) -> dict | None:
+    """How full one window of the usage report is and when it resets, when it says how full."""
+    used = window.get("utilization") if isinstance(window, dict) else None
+    if not isinstance(used, (int, float)) or isinstance(used, bool):
+        return None
+    resets = window.get("resets_at")
+    return {"used": used, **({"resets": resets} if isinstance(resets, str) else {})}
+
+
 def plan_of(limits: Any, usage: Any = None) -> dict:
     """What Claude Code said of the plan during a call, without the fields Freehand has no use for: the newest limit
-    state from its stream, and from its usage report how full each window is and whether extra usage is on. Numbers,
-    times and yes or no only; nothing of it names the account."""
+    state from its stream, and from its usage report how full each window is, how full each limit it keeps for one
+    model is, and whether extra usage is on. Numbers, times, yes or no and the names of models only; nothing of it
+    names the account. Windows it keeps for other products (`seven_day_oauth_apps`, `seven_day_cowork`) are left
+    out: nothing says they count a request made this way."""
     last = (limits or [{}])[-1]
     out = {k: last[k] for k in ("status", "rateLimitType", "resetsAt", "utilization", "overageStatus",
                                 "overageResetsAt", "overageDisabledReason", "isUsingOverage", "overageInUse",
-                                "surpassedThreshold") if last.get(k) is not None}
+                                "overageEnabled", "surpassedThreshold") if last.get(k) is not None}
     report = usage.get("rate_limits") if isinstance(usage, dict) else None
     if isinstance(report, dict):
-        windows = {}
-        for name in WINDOWS:
-            window = report.get(name)
-            used = window.get("utilization") if isinstance(window, dict) else None
-            if isinstance(used, (int, float)) and not isinstance(used, bool):
-                resets = window.get("resets_at")
-                windows[name] = {"used": used, **({"resets": resets} if isinstance(resets, str) else {})}
+        windows = {name: used_of(report.get(name)) for name in WINDOWS}
+        windows = {name: window for name, window in windows.items() if window}
         if windows:
             out["windows"] = windows
+        # A limit for one model, under the name Claude Code shows for it ("Fable"): which model that is, is for
+        # the runtime to compare with the request's model.
+        rows = report.get("model_scoped") if isinstance(report.get("model_scoped"), list) else []
+        models = [{"name": " ".join(row["display_name"].split())[:40], **used_of(row)} for row in rows
+                  if isinstance(row, dict) and isinstance(row.get("display_name"), str)
+                  and row["display_name"].strip() and used_of(row)]
+        if models:
+            out["models"] = models
         extra = report.get("extra_usage")
         if isinstance(extra, dict) and isinstance(extra.get("is_enabled"), bool):
             out["extraUsageEnabled"] = extra["is_enabled"]
@@ -199,7 +260,9 @@ async def call(sdk: Any, request: dict, emit: Callable[[dict], Any], told: Any =
     # that record and removed. The tools keep Freehand's names (CLAUDE_AGENT_SDK_MCP_NO_PREFIX).
     how: dict = {"session_on_disk": True, "prefix_tool_names": False, "session_records": records_dir(),
                  "stop_timeout": STOP_TIMEOUT, "on_account": credential(sdk, request),
-                 "on_process": lambda pid: emit({"runtime": pid})}
+                 "on_process": lambda pid: emit({"runtime": pid}),
+                 # Compared again with what Claude Code says as it starts: the executable may have been replaced.
+                 "accepted_versions": await accepted(sdk, made, request)}
     if request.get("sign_in"):
         await signed_in(made.cli_path, made.env)
         # The other way to hand the conversation over has the SDK build Claude Code a directory and copy its
@@ -215,6 +278,10 @@ async def call(sdk: Any, request: dict, emit: Callable[[dict], Any], told: Any =
     try:
         reply = await sdk.single_inference(request["messages"], tools=tools, options=made,
                                            server_name=SERVER, on_stream_event=relay(emit), **how)
+    except sdk.ClaudeCodeVersionError as exc:
+        tested = ", ".join(sdk.TESTED_CLAUDE_CODE_VERSIONS)
+        said = OTHER_VERSION if exc.started else UNTESTED if exc.version else NO_VERSION
+        raise ClaudeTurnError(said.format(version=exc.version, tested=tested)) from None
     except sdk.InferenceBoundaryError as exc:
         # A status Freehand does not retry: a tool may have run, or the reply may answer another request.
         raise ClaudeTurnError(f"Claude Code went beyond one model request; its reply was discarded ({exc}).") from None
@@ -244,6 +311,7 @@ async def call(sdk: Any, request: dict, emit: Callable[[dict], Any], told: Any =
 async def models(sdk: Any, request: dict) -> dict:
     """The models Claude Code itself offers the account it is signed in with: its handshake, and no model request."""
     made = options(sdk, {**request, "model": None, "system": "", "max_tokens": 1})
+    versions = await accepted(sdk, made, request)
     if request.get("sign_in"):
         await signed_in(made.cli_path, made.env)
     made.tools, made.skills, made.setting_sources, made.strict_mcp_config = [], [], [], True
@@ -251,6 +319,9 @@ async def models(sdk: Any, request: dict) -> dict:
     seen: dict = {}
     async with sdk.ClaudeSDKClient(options=made) as client:
         seen = await client.get_server_info() or {}
+    if seen.get("claude_code_version") not in versions:
+        raise ClaudeTurnError(OTHER_VERSION.format(version=seen.get("claude_code_version"),
+                                                   tested=", ".join(sdk.TESTED_CLAUDE_CODE_VERSIONS)))
     credential(sdk, request)(dict(seen.get("account") or {}))
     listed = []
     for model in seen.get("models") or []:

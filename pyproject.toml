@@ -45,6 +45,16 @@ dev = ["pytest>=8", "pyflakes>=3"]
 copilot = ["microsoft-copilot-sdk==2.0.6; python_version >= '3.11'"]
 vertex = ["google-auth[requests]>=2,<3"]
 
+# What the claude-agent provider needs is a branch of the Claude Agent SDK that is not released, so it is a group of
+# a checkout and not an extra: a published extra cannot name a commit, and would install the released SDK, which
+# has no single_inference(). `uv sync --locked --group claude-agent` installs this commit and nothing newer.
+[dependency-groups]
+claude-agent = ["claude-agent-sdk"]
+
+[tool.uv.sources.claude-agent-sdk]
+git = "https://github.com/realsanket/claude-agent-sdk-python"
+rev = "59ab04aa4241bf3fb90793dbee37a0ae506d7e52"
+
 [tool.setuptools.dynamic]
 version = { attr = "freehand.__version__" }
 

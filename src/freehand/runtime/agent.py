@@ -1744,7 +1744,20 @@ class Agent:
         self.meta["src_hash"] = src_hash(RUNTIME_DIR)   # the code running now is what is on disk
         if resumed:
             self.repair_tool_pairs()
+        self.tidy_claude_code()
         return resumed
+
+    def tidy_claude_code(self) -> None:
+        """What a Freehand that was killed during a call through Claude Code left behind is removed when the next one
+        starts, whichever provider that one uses (see claude_turn.tidy). Housekeeping: it never stops a session."""
+        try:
+            try:
+                from . import claude_turn
+            except ImportError:
+                import claude_turn
+            claude_turn.tidy(self.log)
+        except Exception:  # noqa: BLE001
+            pass
 
     def run(self) -> int:
         """Headless: work on task.md until the model replies without a tool call or a stop condition is reached."""

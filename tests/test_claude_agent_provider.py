@@ -194,6 +194,14 @@ def test_the_plan_is_shown_as_claude_code_last_reported_it_and_never_made_up(hom
         "week 19% used", "extra usage off"]
     signed.provider.claude_agent().plan = {"windows": {"five_hour": {"used": 100}}, "extraUsageEnabled": True}
     assert ui.plan_state_text(signed).endswith(": five-hour window 100% used · extra usage on")
+    # And of each limit it keeps for one model, under its own name for that model.
+    signed.provider.claude_agent().plan = {
+        "windows": {"seven_day": {"used": 21}, "seven_day_opus": {"used": 100}},
+        "models": [{"name": "Fable", "used": 40.4, "resets": "2026-12-19T18:00:00Z"}, {"name": "Sonnet", "used": "?"},
+                   {"used": 3}, "Opus"], "extraUsageEnabled": False}
+    assert ui.plan_state_text(signed).split(": ", 1)[1].split(" · ") == [
+        "week 21% used", "week of Opus 100% used",
+        "Fable 40% used, resets " + time.strftime("%Y-%m-%d %H:%M", time.localtime(1797703200)), "extra usage off"]
 
 
 def test_the_model_picker_lists_what_the_route_can_name(home, key, tmp_path, monkeypatch):

@@ -27,6 +27,7 @@ import pytest
 
 from fake_providers import FakeAnthropic, text, thinking, tool_use
 from fakes import make_session, transcript
+from test_acp import Peer, updates
 from freehand import claude_turn as adapter, session as sessions
 from freehand.runtime import claude_turn, compaction, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, Agent, Cancelled
@@ -241,9 +242,10 @@ def test_the_request_is_the_anthropic_providers_own(isolated, tmp_path):
     assert agent.submit("Say hi.") == ("replied", "done")
     # The key, the address and Freehand's own configuration directory travel beside the request, never in it.
     key = os.environ["ANTHROPIC_API_KEY"]
-    assert [{name: body.pop(name) for name in ("key", "api_base", "config_dir")} for body in stub.bodies] == [
-        {"key": key, "api_base": "http://127.0.0.1:1", "config_dir": str(tmp_path / "freehand-home" / "claude-agent")}
-    ] * 2
+    beside = ("key", "api_base", "config_dir", "approved_version")
+    assert [{name: body.pop(name) for name in beside} for body in stub.bodies] == [
+        {"key": key, "api_base": "http://127.0.0.1:1", "config_dir": str(tmp_path / "freehand-home" / "claude-agent"),
+         "approved_version": None}] * 2
     assert traced == stub.bodies
     assert not [path for path in tmp_path.rglob("*") if path.is_file() and key in path.read_text(errors="ignore")]
     first, second = stub.bodies
@@ -488,6 +490,98 @@ def test_a_killed_adapters_session_files_are_swept_by_a_fresh_one(fake_adapter, 
     assert fake_adapter.sweep() == []
 
 
+def test_what_a_sweep_did_is_said_for_the_person_to_read():
+    swept = [{"session": "a", "removed": True, "why": "its call ended without removing it", "stopped": 4141},
+             {"session": "b", "removed": True, "why": "its call ended while writing it"},
+             {"session": "c", "removed": False, "why": claude_turn.RUNNING},
+             {"session": "d", "removed": False, "why": "it no longer begins with what was written"},
+             {"session": "e", "removed": False, "why": claude_turn.ALREADY_GONE}, "not an entry"]
+    assert claude_turn.swept_notes(swept) == [
+        claude_turn.STOPPED.format(count=1), claude_turn.SWEPT.format(count=2),
+        claude_turn.STILL_RUNNING.format(count=1), claude_turn.KEPT.format(count=1)]
+    # A record whose file was gone already is nothing to tell anyone about.
+    assert claude_turn.swept_notes([swept[4]]) == claude_turn.swept_notes(None) == claude_turn.swept_notes([]) == []
+
+
+def tidying():
+    return [thread for thread in threading.enumerate() if thread.name == "freehand-claude-tidy"]
+
+
+def test_what_an_earlier_freehand_left_is_looked_for_once_whichever_provider_is_used(isolated, tmp_path, monkeypatch):
+    swept = []
+    monkeypatch.setattr(Bridge, "sweep", lambda self: (swept.append(1), [
+        {"session": "one", "removed": True, "why": "its call ended without removing it", "stopped": 4141}])[1])
+    monkeypatch.setattr(claude_turn, "TIDIED", False)
+    home = Path(os.environ["FREEHAND_HOME"])
+    # No record: nothing is started, and not even Freehand's folder is made to look into.
+    assert claude_turn.tidy() is None and swept == [] and not home.exists()
+    records = Path(claude_turn.records_dir())
+    records.mkdir(parents=True)
+    (records / "0b0b0b0b-0000-4000-8000-000000000000.json").write_text("{}")
+    assert claude_turn.tidy() is None and swept == []         # once in a process, and that was it
+    monkeypatch.setattr(claude_turn, "TIDIED", False)
+    agent = Agent(make_session(tmp_path, "http://127.0.0.1:1"))   # the default provider: not this one at all
+    agent.log_to_stderr = False
+    agent.start()
+    assert agent.provider.name != providers.CLAUDE_AGENT
+    for thread in tidying():
+        thread.join(30)
+    assert swept == [1]
+    log = (agent.log_dir / "harness.log").read_text()
+    assert claude_turn.STOPPED.format(count=1) in log and claude_turn.SWEPT.format(count=1) in log
+    agent.start()
+    assert swept == [1] and tidying() == []
+
+
+@pytest.mark.parametrize("fails", ["the look", "the sweep"])
+def test_tidying_up_never_stops_a_session_from_starting(isolated, tmp_path, monkeypatch, fails):
+    def broken(*args, **kwargs):
+        raise RuntimeError("no")
+    monkeypatch.setattr(claude_turn, "TIDIED", False)
+    records = Path(claude_turn.records_dir())
+    records.mkdir(parents=True)
+    (records / "0b0b0b0b-0000-4000-8000-000000000000.json").write_text("{}")
+    monkeypatch.setattr(*((claude_turn, "tidy") if fails == "the look" else (Bridge, "sweep")), broken)
+    agent = Agent(make_session(tmp_path, "http://127.0.0.1:1"))
+    agent.start()
+    for thread in tidying():
+        thread.join(30)
+    assert agent.state_loaded and not (agent.log_dir / "harness.log").exists()
+
+
+def slow_claude(tmp_path):
+    """An executable that says it was started and then never answers."""
+    script, said = tmp_path / "slow-claude", tmp_path / "asked.pid"
+    script.write_text(f"#!{sys.executable}\nimport os, time\nwith open({str(said)!r}, 'w') as out:\n"
+                      "    out.write(str(os.getpid()))\ntime.sleep(120)\n")
+    script.chmod(0o755)
+    return str(script), said
+
+
+def test_a_call_stopped_while_claude_code_is_asked_for_its_sign_in_leaves_no_process(isolated, tmp_path):
+    cli, said = slow_claude(tmp_path)
+
+    async def stopped() -> int:
+        asking = asyncio.ensure_future(adapter.signed_in(cli, {}))
+        while not (said.exists() and said.read_text()):
+            await asyncio.sleep(0.02)
+        asking.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asking
+        return int(said.read_text())
+    # Gone when the call has ended, not up to half a minute later.
+    assert not alive(asyncio.run(stopped()))
+
+
+def test_a_claude_code_that_never_says_how_it_is_signed_in_is_ended_and_nothing_is_sent(isolated, tmp_path,
+                                                                                         monkeypatch):
+    cli, said = slow_claude(tmp_path)
+    monkeypatch.setattr(adapter, "STATUS_TIMEOUT", 1.0)
+    with pytest.raises(ClaudeTurnError) as failure:
+        asyncio.run(adapter.signed_in(cli, {}))
+    assert str(failure.value) == adapter.NO_STATUS and not alive(int(said.read_text()))
+
+
 def test_adapter_stream_names_are_the_anthropic_providers():
     events = [
         {"type": "message_start", "message": {"id": "msg_1"}},
@@ -517,6 +611,11 @@ def test_adapter_stream_names_are_the_anthropic_providers():
     assert ours == theirs and len(ours) == 7
 
 
+class Options(dict):
+    """The SDK's options as the fake keeps them: compared as what was set, read as the SDK's are."""
+    __getattr__ = dict.__getitem__
+
+
 def fake_sdk(outcome):
     class SingleInferenceError(Exception):
         def __init__(self, message, status=None):
@@ -526,20 +625,32 @@ def fake_sdk(outcome):
     class InferenceBoundaryError(SingleInferenceError):
         pass
 
-    calls = []
+    class ClaudeCodeVersionError(SingleInferenceError):
+        def __init__(self, message, version=None, started=False):
+            super().__init__(message)
+            self.version, self.started = version, started
 
-    async def single_inference(messages, *, session_records=None, **kwargs):
+    calls = []
+    errors = SimpleNamespace(SingleInferenceError=SingleInferenceError, InferenceBoundaryError=InferenceBoundaryError,
+                             ClaudeCodeVersionError=ClaudeCodeVersionError)
+
+    async def single_inference(messages, *, session_records=None, accepted_versions=None, **kwargs):
         calls.append((messages, {**kwargs, "session_records": session_records}))
-        result = outcome(SimpleNamespace(SingleInferenceError=SingleInferenceError,
-                                         InferenceBoundaryError=InferenceBoundaryError))
+        sdk.accepted.append(accepted_versions)
+        result = outcome(errors)
         if isinstance(result, Exception):
             raise result
         return result
 
-    return SimpleNamespace(SingleInferenceError=SingleInferenceError, InferenceBoundaryError=InferenceBoundaryError,
-                           HostTool=lambda name, description, schema: (name, description, schema), calls=calls,
-                           ClaudeAgentOptions=lambda **options: options, single_inference=single_inference,
-                           TESTED_CLAUDE_CODE_VERSIONS=(RUNTIME,))
+    async def claude_code_version(cli_path=None, env=None):
+        sdk.asked.append((cli_path, env))
+        return sdk.installed
+
+    sdk = SimpleNamespace(**vars(errors), HostTool=lambda name, description, schema: (name, description, schema),
+                          calls=calls, ClaudeAgentOptions=lambda **options: Options(options),
+                          single_inference=single_inference, TESTED_CLAUDE_CODE_VERSIONS=(RUNTIME,),
+                          claude_code_version=claude_code_version, installed=RUNTIME, asked=[], accepted=[])
+    return sdk
 
 
 RUNTIME = "2.1.353"            # a Claude Code version the fake SDK calls tested
@@ -569,8 +680,10 @@ def test_adapter_options_carry_freehands_settings(isolated, monkeypatch):
     sent["on_process"](4242)
     assert said == [{"runtime": 4242}]
     sent["on_account"]({"apiKeySource": "ANTHROPIC_API_KEY", "tokenSource": "none", "apiProvider": "firstParty"})
+    # No start of Claude Code may replace the executable in the background: the version asked for is the one used.
     env = {"ANTHROPIC_API_KEY": "sk-ant-test-key", "CLAUDE_CONFIG_DIR": "/freehand-home/claude-agent",
-           "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "4096"}
+           "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
+           "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "4096"}
     assert sent["options"] == {
         "cli_path": os.environ["FREEHAND_CLAUDE_CLI"], "cwd": os.getcwd(), "model": "claude-opus-5-5",
         "system_prompt": "SYSTEM", "thinking": {"type": "adaptive"}, "effort": "xhigh", "extra_args": {"bare": None},
@@ -682,7 +795,8 @@ def test_the_sign_in_route_gives_claude_code_no_key_and_no_address(isolated, tmp
         agent.provider.send(agent, token, kind)
     for sent in stub.bodies:
         connection = {name: sent[name] for name in sent if name not in via(agent).body(agent)}
-        assert connection == {"sign_in": True, "claude_config_dir": os.environ["CLAUDE_CONFIG_DIR"]}
+        assert connection == {"sign_in": True, "claude_config_dir": os.environ["CLAUDE_CONFIG_DIR"],
+                              "approved_version": None}
         assert key not in json.dumps(sent)
     # Freehand's own Claude Code directory belongs to the key route; this one does not make it.
     assert not (Path(os.environ["FREEHAND_HOME"]) / "claude-agent").exists()
@@ -753,7 +867,7 @@ def test_extra_usage_beyond_the_plan_is_never_unsaid(isolated, tmp_path, monkeyp
     # And nothing follows it unasked: the next request is refused before anything starts, and is not tried again.
     with pytest.raises(providers.HTTPStatusError) as failure:
         agent.provider.send(agent, None, "none")
-    assert failure.value.status == 400 and failure.value.body == claude_turn.EXTRA_USAGE_STOP
+    assert failure.value.status == 400 and failure.value.body == claude_turn.EXTRA_USAGE_STOP.format(kind="")
     assert "/usage-credits" in failure.value.body and len(stub.bodies) == 1
     status, summary = agent.run_turn(interactive=True)
     assert status == "error" and "extra usage" in summary and len(stub.bodies) == 1
@@ -780,6 +894,11 @@ def test_the_stop_after_extra_usage_ends_when_the_plan_window_does(isolated, tmp
     ({"status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1798761600}, "the five-hour window"),
     ({"status": "rejected", "rateLimitType": "seven_day_opus", "resetsAt": 1798761600}, "the weekly limit for Opus"),
     ({"status": "rejected", "rateLimitType": "overage", "overageDisabledReason": "org_level_disabled"}, "extra usage"),
+    # A name Freehand has no words for is said as Claude Code gave it, and nothing is made of it.
+    ({"status": "rejected", "rateLimitType": "seven_day_overage_included"}, "(seven_day_overage_included)"),
+    # The stream named no limit; its usage report shows which one that counts this model is used up.
+    ({"status": "rejected", "models": [{"name": "Sonnet", "used": 100}]}, "(the limit for Sonnet)"),
+    ({"status": "rejected", "models": [{"name": "Fable", "used": 100}]}, None),
     ({"status": "rejected"}, None)])
 def test_a_plan_limit_is_said_once_and_not_tried_again(isolated, tmp_path, monkeypatch, plan, kind):
     agent = signing_in(tmp_path, monkeypatch, request_max_retries=3)
@@ -801,24 +920,132 @@ def test_a_plan_limit_is_said_once_and_not_tried_again(isolated, tmp_path, monke
     assert status == "error" and "(HTTP 429): You have hit your limit." in summary and "Claude plan" not in summary
 
 
-def test_an_unverified_claude_code_version_is_said_once(isolated, tmp_path, monkeypatch):
+def test_an_approved_untested_claude_code_version_is_said_once(isolated, tmp_path, monkeypatch):
     class Versioned(StubBridge):
         def request(self, operation, data, **how):
             return {**super().request(operation, data, **how), **self.versions.pop(0)}
 
+    monkeypatch.setenv(claude_turn.UNTESTED_SWITCH, "2.9.0")
     agent, _ = new_agent(tmp_path)
     agent.items.append(agent.provider.user([{"type": "input_text", "text": "hi"}]))
-    stub = via(agent).bridge = Versioned(*[[text("ok")]] * 4)
+    stub = via(agent).bridge = Versioned(*[[text("ok")]] * 3)
     stub.versions = [{"runtime_version": RUNTIME, "runtime_tested": True},
                      {"runtime_version": "2.9.0", "runtime_tested": False},
-                     {"runtime_version": "2.9.0", "runtime_tested": False},
-                     {"runtime_version": None, "runtime_tested": False}]
+                     {"runtime_version": "2.9.0", "runtime_tested": False}]
     logged = []
     monkeypatch.setattr(agent, "log", logged.append)
-    for _ in range(4):
-        assert agent.provider.send(agent, "key", "api_key")["output"] == [text("ok")]      # the reply is still used
-    assert logged == [claude_turn.UNTESTED.format(version="2.9.0"),
-                      claude_turn.UNTESTED.format(version="of an unknown version")]
+    for _ in range(3):
+        assert agent.provider.send(agent, "key", "api_key")["output"] == [text("ok")]
+    # The adapter is told which version the person approved, with every call, and what answered is said once.
+    assert [body["approved_version"] for body in stub.bodies] == ["2.9.0"] * 3
+    assert logged == [claude_turn.UNTESTED.format(version="2.9.0")] and "on your approval" in logged[0]
+
+
+@pytest.mark.parametrize("value", ["1", "yes", "true", "any", "*", "latest", "2", "2.", ".1", "2.1.x || 3", " 2.1.353",
+                                   "2.1.353 ", "v2.1.353", ">=2.1.353", "2.1.353,2.1.360"])
+def test_an_approval_that_names_no_exact_version_is_refused_and_nothing_is_sent(isolated, tmp_path, monkeypatch,
+                                                                              value):
+    monkeypatch.setenv(claude_turn.UNTESTED_SWITCH, value)
+    said_ = claude_turn.BAD_APPROVAL.format(value=value)
+    for agent in (new_agent(tmp_path / "key", request_max_retries=3)[0],
+                  signing_in(tmp_path / "sign-in", monkeypatch, request_max_retries=3)):
+        if not agent.items:
+            agent.items.append(agent.provider.user([{"type": "input_text", "text": "hi"}]))
+        stub = via(agent).bridge = StubBridge([text("never")])
+        status, summary = agent.run_turn(interactive=True)
+        assert status == "error" and said_ in summary and stub.bodies == []
+    with pytest.raises(ClaudeTurnError) as failure:
+        claude_turn.models({"provider": "claude-agent", "auth": "claude_code", "workdir": str(tmp_path)})
+    assert str(failure.value) == said_
+
+
+@pytest.mark.parametrize("value,approved", [(None, None), ("", None), ("2.1.360", "2.1.360"), ("3.0", "3.0"),
+                                            ("2.2.0-beta.1", "2.2.0-beta.1"), ("10.20.30+build.5", "10.20.30+build.5")])
+def test_an_approval_names_one_exact_version(monkeypatch, value, approved):
+    if value is None:
+        monkeypatch.delenv(claude_turn.UNTESTED_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(claude_turn.UNTESTED_SWITCH, value)
+    assert claude_turn.approved_version() == approved
+
+
+def reply_of(version=RUNTIME):
+    return SimpleNamespace(content=[{"type": "text", "text": "ok"}], stop_reason="end_turn", model="m",
+                           usage={"input_tokens": 1}, result_subtype="success", appended_text=None,
+                           claude_code_version=version)
+
+
+@pytest.mark.parametrize("installed,approved,sent", [
+    (RUNTIME, None, True),                   # a version the checks were run against
+    ("2.1.360", None, False),                # another one, which nobody approved
+    ("2.1.360", "2.1.360", True),            # another one, approved by its number
+    ("2.1.361", "2.1.360", False),           # the approval was for the version before this one
+    ("2.1.360", "2.1", False),               # and for an exact version, not for every one that begins like it
+    (None, "2.1.360", False),                # an executable that does not say which it is cannot be approved
+    (None, None, False),
+])
+def test_adapter_starts_only_a_tested_or_approved_claude_code(isolated, monkeypatch, installed, approved, sent):
+    monkeypatch.setenv("FREEHAND_CLAUDE_CLI", "/somewhere/claude")
+    sdk = fake_sdk(lambda errors: reply_of(installed))
+    sdk.installed = installed
+    request = {**REQUEST, "approved_version": approved}
+    if sent:
+        out = asyncio.run(adapter.call(sdk, request, lambda message: None))
+        assert (out["runtime_version"], out["runtime_tested"]) == (installed, installed == RUNTIME)
+        # The SDK holds Claude Code to the same versions when it starts: the executable may have been replaced.
+        assert sdk.accepted == [(RUNTIME, approved) if approved else (RUNTIME,)] and len(sdk.calls) == 1
+    else:
+        with pytest.raises(ClaudeTurnError) as failure:
+            asyncio.run(adapter.call(sdk, request, lambda message: None))
+        said_ = str(failure.value)
+        assert failure.value.status == 400 and sdk.calls == [] and "nothing was sent" in said_ and RUNTIME in said_
+        if installed:
+            # What to set, word for word, for this version and no other.
+            assert f"Claude Code {installed} is not a version" in said_
+            assert f"{claude_turn.UNTESTED_SWITCH}={installed}:" in said_
+        else:
+            assert "did not say which version it is" in said_ and claude_turn.UNTESTED_SWITCH not in said_
+    # Asked of the executable the call would start, in the call's own environment.
+    (cli, env), = sdk.asked
+    assert cli == "/somewhere/claude" and env["ANTHROPIC_API_KEY"] == REQUEST["key"]
+
+
+def test_adapter_asks_for_the_version_before_it_asks_for_the_sign_in(isolated, tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_CLAUDE_CLI", signed_in_claude(tmp_path, SUBSCRIBER))
+    for operation in (lambda sdk: adapter.call(sdk, SIGNING_IN, lambda message: None),
+                      lambda sdk: adapter.models(sdk, {"sign_in": True, "workdir": None})):
+        sdk = sign_in_sdk(said())
+        sdk.installed = "2.1.360"
+        with pytest.raises(ClaudeTurnError, match="2.1.360 is not a version"):
+            asyncio.run(operation(sdk))
+        # Not even `claude auth status` was run: an untested Claude Code is not started for anything.
+        assert sdk.calls == [] and not (tmp_path / "status-environment.json").exists()
+
+
+def test_a_claude_code_that_names_another_version_as_it_starts_is_not_used(isolated, monkeypatch):
+    monkeypatch.setenv("FREEHAND_CLAUDE_CLI", "/somewhere/claude")
+    sdk = fake_sdk(lambda errors: errors.ClaudeCodeVersionError("no", version="2.1.360", started=True))
+    with pytest.raises(ClaudeTurnError) as failure:
+        asyncio.run(adapter.call(sdk, REQUEST, lambda message: None))
+    assert str(failure.value) == adapter.OTHER_VERSION.format(version="2.1.360", tested=RUNTIME)
+    assert failure.value.status == 400 and "no reply of it is used" in str(failure.value)
+    # Found by the SDK before it started anything (the executable changed between the two looks): the same refusal.
+    sdk = fake_sdk(lambda errors: errors.ClaudeCodeVersionError("no", version="2.1.361"))
+    with pytest.raises(ClaudeTurnError, match="2.1.361 is not a version"):
+        asyncio.run(adapter.call(sdk, REQUEST, lambda message: None))
+
+
+def test_an_sdk_that_cannot_hold_claude_code_to_a_version_is_not_used(isolated, monkeypatch):
+    monkeypatch.setenv("FREEHAND_CLAUDE_CLI", "/somewhere/claude")
+    older = fake_sdk(lambda errors: reply_of())
+    calls = older.calls
+
+    async def single_inference(messages, *, session_records=None, **kwargs):
+        calls.append(messages)
+    older.single_inference = single_inference
+    with pytest.raises(ClaudeTurnError) as failure:
+        asyncio.run(adapter.call(older, REQUEST, lambda message: None))
+    assert str(failure.value) == adapter.OLD_SDK and calls == []
 
 
 ACCOUNT = {"apiProvider": "firstParty", "subscriptionType": "Claude Max", "email": "person@example.invalid",
@@ -877,6 +1104,14 @@ REPORT = {"rate_limits_available": True, "subscription_type": "max", "session": 
           "rate_limits": {"five_hour": {"utilization": 48, "resets_at": "2026-12-19T18:00:00Z"},
                           "seven_day": {"utilization": 19.5, "resets_at": None},
                           "seven_day_opus": None, "seven_day_sonnet": {"utilization": None, "resets_at": None},
+                          "seven_day_oauth_apps": {"utilization": 100, "resets_at": "2026-12-21T09:00:00Z"},
+                          "seven_day_cowork": {"utilization": 100, "resets_at": None},
+                          "model_scoped": [{"display_name": "Fable", "utilization": 40, "utilization_precise": 40.2,
+                                            "resets_at": "2026-12-21T09:00:00.000000+00:00"},
+                                           {"display_name": "  Opus\n5.5 ", "utilization": 7.5, "resets_at": None},
+                                           {"display_name": "", "utilization": 9}, {"utilization": 9},
+                                           {"display_name": "Haiku", "utilization": None}, "Sonnet", None],
+                          "weekly_scoped_shares": [{"limit_index": 0, "used_percent_of_weekly": 12}],
                           "amber_cistern": {"utilization": 7}, "usage_credits_settings_path": "/settings/usage",
                           "extra_usage": {"is_enabled": False, "monthly_limit": 5000, "used_credits": 12,
                                           "disabled_reason": "out_of_credits"}}}
@@ -885,7 +1120,20 @@ REPORT = {"rate_limits_available": True, "subscription_type": "max", "session": 
 def test_adapter_reads_the_plans_windows_from_claude_codes_usage_report():
     read = adapter.plan_of(None, REPORT)
     assert read == {"windows": {"five_hour": {"used": 48, "resets": "2026-12-19T18:00:00Z"},
-                                "seven_day": {"used": 19.5}}, "extraUsageEnabled": False}
+                                "seven_day": {"used": 19.5}},
+                    # The limits it keeps for one model, under its own name for the model; a row that names none
+                    # or says nothing of how full it is, is left out.
+                    "models": [{"name": "Fable", "used": 40, "resets": "2026-12-21T09:00:00.000000+00:00"},
+                               {"name": "Opus 5.5", "used": 7.5}],
+                    "extraUsageEnabled": False}
+    # The windows it keeps for other products are not read: nothing says they count a request made this way.
+    assert "seven_day_oauth_apps" not in json.dumps(read) and "cowork" not in json.dumps(read)
+    for odd in ({"rate_limits": {"model_scoped": {"display_name": "Fable", "utilization": 100}}},
+                {"rate_limits": {"model_scoped": "Fable"}}, {"rate_limits": {"model_scoped": [["Fable", 100]]}}):
+        assert adapter.plan_of(None, odd) == {}
+    # What the stream says of extra usage being turned on for the account is kept as it is.
+    assert adapter.plan_of([{"status": "allowed", "overageEnabled": True, "somethingElse": 1}]) == {
+        "status": "allowed", "overageEnabled": True}
     # Beside what the stream said, when it said anything; and nothing is made of a report that holds nothing.
     stream = {"status": "allowed", "rateLimitType": "five_hour"}
     assert adapter.plan_of([stream], REPORT) == {**stream, **read}
@@ -905,7 +1153,7 @@ def usage_sdk(asked, failure=None):
     async def single_inference(messages, *, tools=(), options=None, server_name="host", on_stream_event=None,
                                prefix_tool_names=True, session_on_disk=False, announcements=None,
                                session_records=None, stop_timeout=5.0, on_process=None, on_account=None,
-                               plan_usage=False):
+                               plan_usage=False, accepted_versions=None):
         asked.append(plan_usage)
         if failure:
             error = sdk.SingleInferenceError("You have hit your limit.", 429)
@@ -960,6 +1208,183 @@ def test_times_from_claude_code_are_read_in_either_of_its_forms():
         assert claude_turn.full_window(none) is None
 
 
+OPUS, SONNET, HAIKU, FABLE = "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"
+
+
+@pytest.mark.parametrize("label,model,counted", [
+    ("Opus", OPUS, True), ("Opus", "claude-opus-5-5[1m]", True), ("opus", "opus", True), ("Opus", SONNET, False),
+    ("Opus", HAIKU, False), ("Fable", FABLE, True), ("Fable", OPUS, False), ("Claude Fable", FABLE, True),
+    # A version in the name has to be the model's own.
+    ("Opus 5.5", OPUS, True), ("Opus 4.1", OPUS, False), ("Sonnet 5", SONNET, True), ("Sonnet 4", SONNET, False),
+    # Each number as often as the name has it: 5.5 is not 5.0, and a date after the version changes nothing.
+    ("Opus 5.5", "claude-opus-5-0", False), ("Opus 5.5", "claude-opus-5-5-20261101", True), ("Opus 5", OPUS, True),
+    # A name that is only part of a word is not that word.
+    ("Son", SONNET, False),
+    # Nothing to compare on one side or the other: the limit is taken to count the request.
+    ("Opus", None, True), ("Opus", "", True), ("", OPUS, True), (None, OPUS, True), ("Claude", OPUS, True),
+    ("—", HAIKU, True),
+])
+def test_a_limit_for_some_models_counts_only_the_models_its_name_names(label, model, counted):
+    assert claude_turn.names(label, model) is counted
+    assert claude_turn.counts(claude_turn.ROW + str(label or ""), model) is counted
+
+
+@pytest.mark.parametrize("name,models", [
+    ("five_hour", {OPUS, SONNET, HAIKU, FABLE}), ("seven_day", {OPUS, SONNET, HAIKU, FABLE}),
+    ("seven_day_opus", {OPUS}), ("seven_day_sonnet", {SONNET}), ("model:Fable", {FABLE}),
+    # Extra usage, a limit with a new name, and no name at all: no model is assumed to be free of it.
+    ("overage", {OPUS, SONNET, HAIKU, FABLE}), ("seven_day_overage_included", {OPUS, SONNET, HAIKU, FABLE}),
+    ("something_new", {OPUS, SONNET, HAIKU, FABLE}), (None, {OPUS, SONNET, HAIKU, FABLE}),
+])
+def test_which_models_each_of_the_plans_limits_counts(name, models):
+    assert {model for model in (OPUS, SONNET, HAIKU, FABLE) if claude_turn.counts(name, model)} == models
+
+
+def test_only_a_limit_that_counts_the_model_is_one_it_has_used_up():
+    ends = iso(9000)
+    plan = {"windows": {"five_hour": window(48), "seven_day": window(60), "seven_day_opus": window(100, ends)},
+            "models": [{"name": "Fable", "used": 100, "resets": iso(5000)}, {"name": "Sonnet", "used": 99},
+                       {"name": 7, "used": 100}, "not a row", {"used": 100}]}
+    assert claude_turn.full_window(plan, OPUS) == ("seven_day_opus", 9000.0)
+    assert claude_turn.full_window(plan, FABLE) == ("model:Fable", 5000.0)
+    assert claude_turn.full_window(plan, HAIKU) is None and claude_turn.full_window(plan, SONNET) is None
+    # With no model named, every limit counts; and a window for every model is one for each of them.
+    assert claude_turn.full_window(plan) == ("seven_day_opus", 9000.0)
+    plan["windows"]["five_hour"] = window(100, iso(1000))
+    assert claude_turn.full_window(plan, HAIKU) == ("five_hour", 1000.0)
+    assert claude_turn.full_window(plan, OPUS) == ("seven_day_opus", 9000.0)     # of the two, the one that ends last
+    for unread in ({"models": {"name": "Fable", "used": 100}}, {"models": [{"name": "Fable", "used": True}]},
+                   {"models": [{"name": "Fable", "used": "100"}]}, {"windows": [["five_hour", 100]]}, "text"):
+        assert claude_turn.full_window(unread, FABLE) is None
+
+
+def on(agent, model):
+    """The person's switch to another model, as /model makes it."""
+    agent.cfg["model"] = model
+
+
+def held_with(agent):
+    with pytest.raises(providers.HTTPStatusError) as failure:
+        agent.provider.send(agent, None, "none")
+    assert failure.value.status == 400
+    return failure.value.body
+
+
+@pytest.mark.parametrize("plan,held,said,free", [
+    ({"windows": {"five_hour": window(40), "seven_day_opus": window(100, "2099-01-01T00:00:00Z")}}, OPUS,
+     "(the weekly limit for Opus)", [SONNET, HAIKU, FABLE]),
+    ({"windows": {"seven_day": window(55), "seven_day_sonnet": window(100)}}, SONNET, "(the weekly limit for Sonnet)",
+     [OPUS, HAIKU, FABLE]),
+    ({"windows": {"five_hour": window(40)}, "models": [{"name": "Fable", "used": 100}]}, FABLE,
+     "(the limit for Fable)", [OPUS, SONNET, HAIKU]),
+])
+def test_a_limit_for_one_model_holds_back_requests_to_that_model_only(isolated, tmp_path, monkeypatch, plan, held,
+                                                                     said, free):
+    agent = signing_in(tmp_path, monkeypatch, model=held)
+    stub = via(agent).bridge = PlanBridge({**plan, "extraUsageEnabled": True}, *[[text("ok")]] * 5)
+    assert agent.provider.send(agent, None, "none")["output"] == [text("ok")]
+    refusal = held_with(agent)
+    assert f"limit is reached {said}" in refusal and "would be billed as extra usage" in refusal
+    assert "that this limit counts" in refusal and len(stub.bodies) == 1
+    # Another model is not what that limit counts: the request is the plan's as before, and it is sent.
+    for sent, model in enumerate(free, 2):
+        on(agent, model)
+        assert agent.provider.send(agent, None, "none")["output"] == [text("ok")]
+        assert stub.bodies[-1]["model"] == model and len(stub.bodies) == sent
+    # Back on the model it does count, the request is held as before: nothing was unsaid by the others.
+    on(agent, held)
+    assert said in held_with(agent) and len(stub.bodies) == 4
+    monkeypatch.setenv(claude_turn.EXTRA_USAGE_SWITCH, "1")
+    assert agent.provider.send(agent, None, "none")["output"] == [text("ok")] and stub.bodies[-1]["model"] == held
+
+
+@pytest.mark.parametrize("limit,billed_on,held,free", [
+    ("seven_day_opus", OPUS, [OPUS, "claude-opus-5-5[1m]"], [SONNET, HAIKU, FABLE]),
+    ("seven_day_sonnet", SONNET, [SONNET], [OPUS, HAIKU]),
+    # A window for every model, extra usage itself, a name Freehand does not know, no name: every model is held.
+    ("five_hour", HAIKU, [OPUS, SONNET, HAIKU, FABLE], []),
+    ("overage", OPUS, [OPUS, SONNET, HAIKU, FABLE], []),
+    ("something_new", SONNET, [OPUS, SONNET, HAIKU, FABLE], []),
+    (None, FABLE, [OPUS, SONNET, HAIKU, FABLE], []),
+    # Claude Code named a limit that does not count the model it billed: that model is held all the same.
+    ("seven_day_opus", HAIKU, [OPUS, HAIKU], [SONNET]),
+])
+def test_after_a_reply_billed_as_extra_usage_nothing_the_same_limit_counts_follows(isolated, tmp_path, monkeypatch,
+                                                                                   limit, billed_on, held, free):
+    agent = signing_in(tmp_path, monkeypatch, model=billed_on)
+    billed = {"status": "allowed", "isUsingOverage": True, **({"rateLimitType": limit} if limit else {})}
+    stub = via(agent).bridge = PlanBridge(billed, *[[text("ok")]] * 8)
+    logged = []
+    monkeypatch.setattr(agent, "log", logged.append)
+    agent.provider.send(agent, None, "none")
+    assert logged == [claude_turn.EXTRA_USAGE]
+    stub.plan = {"status": "allowed", "isUsingOverage": False}       # what any later reply would carry
+    for model in held:
+        on(agent, model)
+        refusal = held_with(agent)
+        assert "was billed as extra usage" in refusal and len(stub.bodies) == 1
+        assert (claude_turn.KINDS[limit] in refusal) if limit in claude_turn.FAMILIES else "limit," in refusal
+    for sent, model in enumerate(free, 2):
+        on(agent, model)
+        assert agent.provider.send(agent, None, "none")["output"] == [text("ok")] and len(stub.bodies) == sent
+    # A reply from a model the limit does not count says nothing about the limit: the hold stands.
+    on(agent, held[0])
+    held_with(agent)
+    # The person's word sends it; and that reply, within the plan again, ends the hold.
+    monkeypatch.setenv(claude_turn.EXTRA_USAGE_SWITCH, "1")
+    agent.provider.send(agent, None, "none")
+    monkeypatch.delenv(claude_turn.EXTRA_USAGE_SWITCH)
+    assert via(agent).extra_usage is False
+    assert agent.provider.send(agent, None, "none")["output"] == [text("ok")]
+
+
+@pytest.mark.parametrize("model,limit", [(OPUS, True), ("claude-opus-5-5[1m]", True), (HAIKU, False),
+                                         (SONNET, False)])
+def test_a_refusal_beside_a_full_limit_for_other_models_is_an_ordinary_refusal(isolated, tmp_path, monkeypatch,
+                                                                               model, limit):
+    agent = signing_in(tmp_path, monkeypatch, request_max_retries=0, model=model)
+    refused = ClaudeTurnError("Too many requests.", 429)
+    refused.plan = {"windows": {"five_hour": window(40), "seven_day_opus": window(100, iso(1797843600))}}
+    stub = via(agent).bridge = StubBridge(refused, [text("never")])
+    outcome, summary = agent.run_turn(interactive=True)
+    assert outcome == "error" and len(stub.bodies) == 1
+    assert ("The Claude plan's limit is reached (the weekly limit for Opus)" in summary) is limit
+    # Not the plan's refusal: the service's own status and words, under Freehand's own rules for a 429.
+    assert limit or ("HTTP 429" in summary and "Too many requests." in summary and "Claude plan" not in summary)
+
+
+def test_an_error_without_a_usage_report_unsays_nothing(isolated, tmp_path, monkeypatch):
+    agent = signing_in(tmp_path, monkeypatch, request_max_retries=0, model=OPUS)
+    full = {"windows": {"seven_day_opus": window(100)}, "extraUsageEnabled": True}
+    failed = ClaudeTurnError("Overloaded", 529)
+    failed.plan = {"status": "allowed", "rateLimitType": "five_hour"}        # the stream's word only
+    stub = via(agent).bridge = PlanBridge(full, [text("ok")], failed, [text("never")])
+    agent.provider.send(agent, None, "none")
+    monkeypatch.setenv(claude_turn.EXTRA_USAGE_SWITCH, "1")
+    with pytest.raises(providers.HTTPStatusError):
+        agent.provider.send(agent, None, "none")
+    monkeypatch.delenv(claude_turn.EXTRA_USAGE_SWITCH)
+    assert via(agent).plan == failed.plan and len(stub.bodies) == 2
+    assert "(the weekly limit for Opus)" in held_with(agent) and len(stub.bodies) == 2
+    # A newer report, even with an error, is what counts from then on.
+    failed.plan = {"windows": {"seven_day_opus": window(3)}, "extraUsageEnabled": True}
+    stub.outcomes[:0] = [failed]
+    monkeypatch.setenv(claude_turn.EXTRA_USAGE_SWITCH, "1")
+    with pytest.raises(providers.HTTPStatusError):
+        agent.provider.send(agent, None, "none")
+    monkeypatch.delenv(claude_turn.EXTRA_USAGE_SWITCH)
+    assert via(agent).held(OPUS) is None
+
+
+def test_extra_usage_the_stream_reports_as_turned_on_holds_like_the_usage_reports_word(isolated, tmp_path,
+                                                                                       monkeypatch):
+    agent = signing_in(tmp_path, monkeypatch)
+    plan = {"status": "allowed", "overageEnabled": True, "windows": {"five_hour": window(100)}}
+    stub = via(agent).bridge = PlanBridge(plan, [text("ok")], [text("never")])
+    agent.provider.send(agent, None, "none")
+    assert "(the five-hour window)" in held_with(agent) and len(stub.bodies) == 1
+
+
 def test_a_request_extra_usage_would_pay_for_is_held_back_before_it_is_sent(isolated, tmp_path, monkeypatch):
     agent = signing_in(tmp_path, monkeypatch)
     ends = int(time.time()) + 3600
@@ -988,7 +1413,7 @@ def test_a_request_extra_usage_would_pay_for_is_held_back_before_it_is_sent(isol
     monkeypatch.setattr(claude_turn.time, "time", lambda: ends + 1)
     stub.plan = {"windows": {"five_hour": window(2, iso(ends + 18000))}, "extraUsageEnabled": True}
     assert agent.provider.send(agent, None, "none")["output"] == [text("after the reset")]
-    assert via(agent).extra_usage_next is None
+    assert via(agent).held(agent.cfg["model"]) is None
 
 
 @pytest.mark.parametrize("plan", [
@@ -1072,7 +1497,8 @@ def sign_in_sdk(reply):
 
     async def single_inference(messages, *, tools=(), options=None, server_name="host", on_stream_event=None,
                                prefix_tool_names=True, session_on_disk=False, announcements=None,
-                               session_records=None, stop_timeout=5.0, on_process=None, on_account=None):
+                               session_records=None, stop_timeout=5.0, on_process=None, on_account=None,
+                               accepted_versions=None):
         calls.append((messages, {"options": options, "prefix_tool_names": prefix_tool_names,
                                  "session_on_disk": session_on_disk, "announcements": announcements,
                                  "session_records": session_records, "on_account": on_account}))
@@ -1095,6 +1521,7 @@ def test_adapter_sign_in_options_name_no_credential(isolated, tmp_path, monkeypa
     made = adapter.options(sdk, SIGNING_IN)
     assert made.env == {**adapter.SIGN_IN_ENV, "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "4096",
                         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1"}
+    assert made.env["DISABLE_AUTOUPDATER"] == "1"            # nor does it update itself under the person's sign-in
     assert not [name for name in made.env if "KEY" in name or "TOKEN" in name.replace("MAX_OUTPUT_TOKENS", "")
                 or "BASE_URL" in name]
     # Bare mode reads no sign-in, so this route cannot use it.
@@ -1261,7 +1688,8 @@ def test_freehand_asks_claude_code_for_models_on_the_sign_in_route_only(isolated
     monkeypatch.setenv(claude_turn.SIGN_IN_SWITCH, "1")
     assert claude_turn.models(signed)["models"] == [{"id": "claude-haiku-5-5"}]
     assert seen == [("models", {"sign_in": True, "workdir": str(tmp_path),
-                                "claude_config_dir": os.environ["CLAUDE_CONFIG_DIR"]}), "closed"]
+                                "claude_config_dir": os.environ["CLAUDE_CONFIG_DIR"], "approved_version": None}),
+                    "closed"]
     with pytest.raises(ClaudeTurnError, match="for its own sign-in only"):       # with a key, the API lists them
         claude_turn.models({"provider": "claude-agent"})
     assert len(seen) == 2
@@ -1273,11 +1701,17 @@ class BlockingSDK:
     def __init__(self):
         self.started, self.cancelled = [], []
         self.SingleInferenceError = self.InferenceBoundaryError = type("SingleInferenceError", (Exception,), {})
+        self.ClaudeCodeVersionError = type("ClaudeCodeVersionError", (self.SingleInferenceError,), {})
         self.TESTED_CLAUDE_CODE_VERSIONS = (RUNTIME,)
         self.HostTool = lambda name, description, schema: name
         self.ClaudeAgentOptions = lambda **options: SimpleNamespace(**options)
 
-        async def single_inference(messages, *, session_records=None, on_process=None, **more):
+        async def claude_code_version(cli_path=None, env=None):
+            return RUNTIME
+        self.claude_code_version = claude_code_version
+
+        async def single_inference(messages, *, session_records=None, on_process=None, accepted_versions=None,
+                                   **more):
             self.started.append(messages[0]["content"])
             on_process(4242)
             try:
@@ -1520,6 +1954,12 @@ def session_files(directory):
 
 
 def records():
+    """Freehand's records of session files: one for each call that is running."""
+    return sorted(Path(claude_turn.records_dir()).glob("*.json"))
+
+
+def record_folder():
+    """Everything in the folder of those records, the note of each call's Claude Code process included."""
     folder = Path(claude_turn.records_dir())
     return sorted(folder.iterdir()) if folder.exists() else []
 
@@ -1530,7 +1970,7 @@ def nothing_left_behind(root=None):
     own = own_directory()
     files = [p.relative_to(own).as_posix() for p in own.rglob("*") if p.is_file()]
     assert not [f for f in files if f.endswith(".jsonl") or "credentials" in f or f.startswith("projects/")]
-    assert records() == []
+    assert record_folder() == []
     assert list(Path(os.environ["CLAUDE_CONFIG_DIR"]).iterdir()) == []
 
 
@@ -1935,6 +2375,53 @@ def test_an_adapter_left_alone_stops_claude_code_and_tidies_up_by_itself(native,
         server.close()
 
 
+def test_what_a_killed_freehand_left_is_tidied_by_the_next_one_on_any_provider(native, tmp_path, monkeypatch):
+    held, arrived, release = held_reply([text("never read")])
+    server = FakeAnthropic([held])
+    session = make_session(tmp_path, server.url, provider="claude-agent", api_key_env="ANTHROPIC_API_KEY",
+                           model="claude-sonnet-5-5", shell_environment_policy={"inherit": "core"},
+                           stream_max_retries=0, request_max_retries=0)
+    host = subprocess.Popen([sys.executable, "-c", HOST, str(session)], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    runtime = None
+    try:
+        assert arrived.wait(60)
+        record, = records()
+        adapter_pid = json.loads(record.read_text())["pid"]
+        runtime, = children(adapter_pid)
+        left, = session_files(own_directory())
+        # Freehand and its adapter at once, outright: no code of theirs runs, and nobody tells Claude Code.
+        os.kill(host.pid, signal.SIGKILL)
+        os.kill(adapter_pid, signal.SIGKILL)
+        host.wait(timeout=30)
+        assert gone(adapter_pid, 10)
+        time.sleep(1)
+        # It does not notice by itself: still at its request, with the session file and Freehand's record of it.
+        assert alive(runtime) and left.exists() and len(records()) == 1
+        # The next Freehand is on another provider altogether, and tidies up all the same.
+        monkeypatch.setattr(claude_turn, "TIDIED", False)
+        other = Agent(make_session(tmp_path / "other", "http://127.0.0.1:1"))
+        other.log_to_stderr = False
+        other.start()
+        assert other.provider.name != providers.CLAUDE_AGENT
+        for thread in tidying():
+            thread.join(60)
+        assert gone(runtime, 10) and not left.exists()
+        release.set()
+        time.sleep(2)                                # the time in which it would have written the session again
+        nothing_left_behind()
+        log = (other.log_dir / "harness.log").read_text()
+        assert claude_turn.STOPPED.format(count=1) in log and claude_turn.SWEPT.format(count=1) in log
+        assert len(server.requests) == 1
+    finally:
+        release.set()
+        host.kill()
+        host.wait(timeout=30)
+        if runtime and alive(runtime):
+            os.kill(runtime, signal.SIGKILL)
+        server.close()
+
+
 def test_two_sessions_at_once_stay_apart(run):
     held, arrived, release = held_reply([bash(1, "echo first >> log.txt")])
     a = run([held, [text("First done.")]], where="a")
@@ -2121,16 +2608,27 @@ def test_the_claude_code_version_in_use_is_one_the_checks_were_run_against(run):
 # executable says of the account as it starts is rewritten to what a signed-in one says (ACCOUNT, as observed), by a
 # child that passes the rest of its output through: the process Freehand starts and stops stays the real executable.
 
-def wrapped_claude(root, url, status=SUBSCRIBER, credential="ANTHROPIC_AUTH_TOKEN", account=ACCOUNT):
+def wrapped_claude(root, url, status=SUBSCRIBER, credential="ANTHROPIC_AUTH_TOKEN", account=ACCOUNT, version=None):
     script = root / "signed-in-claude"
     script.write_text(f"#!{sys.executable}\n" + r'''
 import json, os, sys
-STATUS, HERE, REAL, URL, CREDENTIAL, ACCOUNT = %r, %r, %r, %r, %r, %r
+STATUS, HERE, REAL, URL, CREDENTIAL, ACCOUNT, VERSION = %r, %r, %r, %r, %r, %r, %r
+if sys.argv[1:] == ["--version"]:
+    # A question to the executable, not a start of Claude Code: kept apart from the starts.
+    with open(os.path.join(HERE, "version-asked.jsonl"), "a") as out:
+        out.write(json.dumps(os.getpid()) + "\n")
+    if VERSION is None:
+        os.execv(REAL, [REAL, "--version"])
+    print(VERSION + " (Claude Code)")
+    sys.exit(0)
 if sys.argv[1:] == ["auth", "status", "--json"]:
+    with open(os.path.join(HERE, "status-asked.jsonl"), "a") as out:
+        out.write(json.dumps(os.getpid()) + "\n")
     print(json.dumps(STATUS))
     sys.exit(0 if STATUS.get("loggedIn") else 1)
 with open(os.path.join(HERE, "runtime-started.jsonl"), "a") as out:
-    given = {k: v for k, v in os.environ.items() if k.startswith(("ANTHROPIC_", "CLAUDE_", "AWS_", "ENABLE_"))}
+    given = {k: v for k, v in os.environ.items()
+             if k.startswith(("ANTHROPIC_", "CLAUDE_", "AWS_", "ENABLE_", "DISABLE_"))}
     out.write(json.dumps({"arguments": sys.argv[1:], "given": given, "pid": os.getpid()}) + "\n")
 os.environ.update({"ANTHROPIC_BASE_URL": URL, CREDENTIAL: "made-up-" + CREDENTIAL.lower()})
 if ACCOUNT is not None:
@@ -2152,7 +2650,25 @@ if ACCOUNT is not None:
     os.dup2(write, 1)
     os.close(write)
 os.execv(REAL, [REAL] + sys.argv[1:])
-''' % (status, str(root), os.environ["FREEHAND_CLAUDE_CLI"], url, credential, account))
+''' % (status, str(root), os.environ["FREEHAND_CLAUDE_CLI"], url, credential, account, version))
+    script.chmod(0o755)
+    return str(script)
+
+
+def versioned_claude(root, version):
+    """The official executable, except that it says it is another version when asked which it is."""
+    script = root / "claude-of-another-version"
+    script.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, sys
+HERE, REAL, VERSION = %r, %r, %r
+with open(os.path.join(HERE, "runtime-started.jsonl" if sys.argv[1:] != ["--version"] else "version-asked.jsonl"),
+          "a") as out:
+    out.write(json.dumps({"arguments": sys.argv[1:], "pid": os.getpid()}) + "\n")
+if sys.argv[1:] == ["--version"]:
+    print(VERSION + " (Claude Code)")
+    sys.exit(0)
+os.execv(REAL, [REAL] + sys.argv[1:])
+''' % (str(root), os.environ["FREEHAND_CLAUDE_CLI"], version))
     script.chmod(0o755)
     return str(script)
 
@@ -2165,14 +2681,15 @@ def signed_in_run(native, tmp_path, monkeypatch):
     monkeypatch.setenv(claude_turn.SIGN_IN_SWITCH, "1")
     runs = []
 
-    def start(script, status=SUBSCRIBER, credential="ANTHROPIC_AUTH_TOKEN", account=ACCOUNT, **config):
+    def start(script, status=SUBSCRIBER, credential="ANTHROPIC_AUTH_TOKEN", account=ACCOUNT, version=None,
+              **config):
         one = Run(tmp_path, monkeypatch, script, None, **{"auth": "claude_code", **config})
         # Freehand's own setting is Anthropic's address; only the wrapper knows where the scripted API is.
         one.agent.cfg["api_base"] = None
         config = one.session / "config.json"
         config.write_text(json.dumps({**json.loads(config.read_text()), "api_base": None}))
         monkeypatch.setenv("FREEHAND_CLAUDE_CLI",
-                           wrapped_claude(tmp_path, one.server.url, status, credential, account))
+                           wrapped_claude(tmp_path, one.server.url, status, credential, account, version))
         runs.append(one)
         return one
     yield start
@@ -2180,9 +2697,54 @@ def signed_in_run(native, tmp_path, monkeypatch):
         one.close()
 
 
-def started(root):
-    log = root / "runtime-started.jsonl"
+def started(root, log="runtime-started.jsonl"):
+    log = root / log
     return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+UNTESTED_VERSION = "2.1.999"
+
+
+def test_a_claude_code_of_an_untested_version_is_not_started_until_that_version_is_approved(run, monkeypatch):
+    one = run([[bash(1, "echo one >> log.txt; echo one")], [text("Done.")], [text("Never.")]], request_max_retries=3,
+              stream_max_retries=3)
+    monkeypatch.setenv("FREEHAND_CLAUDE_CLI", versioned_claude(one.root, UNTESTED_VERSION))
+    outcome, summary = one.agent.submit("Do it.")
+    assert outcome == "error" and f"Claude Code {UNTESTED_VERSION} is not a version" in summary
+    assert f"{claude_turn.UNTESTED_SWITCH}={UNTESTED_VERSION}:" in summary and RUNTIME in summary
+    # Asked which version it is, once, and nothing more: no start, no request, no session, no retry.
+    assert len(started(one.root, "version-asked.jsonl")) == 1 and started(one.root) == []
+    assert one.requests == [] and one.ran() == []
+    nothing_left_behind()
+    # An approval of some other version is not an approval of this one.
+    monkeypatch.setenv(claude_turn.UNTESTED_SWITCH, "2.1.998")
+    outcome, summary = one.agent.submit("Do it.")
+    assert outcome == "error" and "nothing was sent" in summary and one.requests == [] and started(one.root) == []
+    # The person's word for this very version: the turn runs as any other, every reply checked as before.
+    monkeypatch.setenv(claude_turn.UNTESTED_SWITCH, UNTESTED_VERSION)
+    assert one.agent.submit("Do it.") == ("replied", "Done.")
+    assert len(one.requests) == 2 and one.ran() == ["one"] and len(started(one.root)) == 2
+    assert [len(request["messages"]) for request in one.requests] == [1, 3]
+    nothing_left_behind()
+    # Withdrawn, it is refused again: the approval is read with every call, not remembered.
+    monkeypatch.delenv(claude_turn.UNTESTED_SWITCH)
+    outcome, summary = one.agent.submit("And again.")
+    assert outcome == "error" and "nothing was sent" in summary and len(one.requests) == 2
+
+
+def test_sign_in_route_asks_no_untested_claude_code_how_it_is_signed_in(signed_in_run, monkeypatch):
+    one = signed_in_run([[text("Hello.")], [text("Never.")]], version=UNTESTED_VERSION)
+    outcome, summary = one.agent.submit("Say hello.")
+    assert outcome == "error" and f"Claude Code {UNTESTED_VERSION} is not a version" in summary
+    # Not started for anything: not for its sign-in status, and not for its list of models either.
+    assert started(one.root, "status-asked.jsonl") == [] and started(one.root) == [] and one.requests == []
+    with pytest.raises(ClaudeTurnError, match="is not a version"):
+        claude_turn.models(one.agent.cfg)
+    assert started(one.root, "status-asked.jsonl") == [] and started(one.root) == []
+    monkeypatch.setenv(claude_turn.UNTESTED_SWITCH, UNTESTED_VERSION)
+    assert one.agent.submit("Say hello.") == ("replied", "Hello.")
+    assert len(one.requests) == 1 and len(started(one.root, "status-asked.jsonl")) == 1
+    assert not list(Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl")) and record_folder() == []
 
 
 def runtime_notes(messages):
@@ -2242,7 +2804,7 @@ def test_sign_in_route_freehand_runs_the_loop_and_gives_no_key(signed_in_run):
     # The session file existed for each call only, and Freehand kept nothing of Claude Code's.
     theirs = Path(os.environ["CLAUDE_CONFIG_DIR"])
     assert not list(theirs.rglob("*.jsonl")) and not (one.root / "freehand-home" / "claude-agent").exists()
-    assert records() == [] and one.agent.meta["auth"] == "claude_code"
+    assert record_folder() == [] and one.agent.meta["auth"] == "claude_code"
     assert key not in "".join(p.read_text(errors="replace") for p in theirs.rglob("*") if p.is_file())
     # Asked for the plan's usage beside each request, a Claude Code that has no plan reports none; none is made up.
     assert via(one.agent).plan == {}
@@ -2299,7 +2861,7 @@ def test_sign_in_route_discards_what_an_api_key_signed(signed_in_run, account, s
     assert "billed to a key" not in json.dumps(transcript(one.session))
     # Not tried again. The start-up message comes as the request goes out, so one may have been sent by then.
     assert len(one.requests) <= most and len(one.asked) == 1
-    assert not list(Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl")) and records() == []
+    assert not list(Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl")) and record_folder() == []
 
 
 def test_sign_in_route_keeps_freehands_rules_for_failures_and_cut_off_replies(signed_in_run):
@@ -2328,7 +2890,7 @@ def test_sign_in_route_stopping_a_reply_leaves_their_directory_as_it_was(signed_
     release.set()
     assert outcome == ["cancelled"] and one.bridge.last_stop == "asked" and not alive(runtime)
     assert one.bridge.process is adapter_process and adapter_process.poll() is None
-    assert session_files(theirs) == [mine] and records() == [] and not ours.exists()
+    assert session_files(theirs) == [mine] and record_folder() == [] and not ours.exists()
     assert mine.read_text().count("my own work") == 1 and one.ran() == []
     assert one.agent.submit("Hello again.") == ("replied", "After the stop.")
     # The adapter stayed, and with it what Claude Code had said once about its surroundings: it is where it was.
@@ -2366,7 +2928,7 @@ def test_sign_in_route_removes_its_own_orphaned_file_and_never_one_of_theirs(sig
             out.write(json.dumps({"type": "user", "message": {"role": "user", "content": "and then?"}}) + "\n")
     again = one.reopened()
     assert again.submit("Still there?") == ("replied", "Back again.")
-    assert left.exists() is continued and records() == []
+    assert left.exists() is continued and record_folder() == []
     assert session_files(theirs) == sorted([beside, elsewhere] + ([left] if continued else []))
     assert beside.read_text() == row and elsewhere.read_text() == row
     assert (claude_turn.SWEPT.format(count=1) in one.logged()) is not continued
@@ -2383,7 +2945,7 @@ def test_sign_in_route_lists_the_models_claude_code_names_without_a_model_reques
     # Whatever Claude Code named, and nothing Freehand added: no list of its own is mixed in.
     assert names and len(set(names)) == len(names) and all(isinstance(name, str) and name for name in names)
     assert set(listed["models"][0]) == {"id", "efforts", "adaptive_thinking", "thinking_off"}
-    assert not list(Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl")) and records() == []
+    assert not list(Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl")) and record_folder() == []
     # Claude Code was asked how it is signed in first, and was started with no key and no address.
     run, = started(one.root)
     assert not [name for name in run["given"] if "KEY" in name or "AUTH" in name or "BASE_URL" in name]
@@ -2406,4 +2968,210 @@ def test_sign_in_route_what_claude_code_says_once_is_said_anew_after_a_restart(s
     # Whatever it says and wherever, the conversation beside it is Freehand's, whole and unchanged.
     for request, body in zip(one.requests, one.asked):
         assert conversation(runtime_notes(request["messages"])[1]) == conversation(body["messages"])
-    assert not list(Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl")) and records() == []
+    assert not list(Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl")) and record_folder() == []
+
+
+# ---- the ACP server (`freehand acp`) on this provider, through its real stdio entry point ------------------------ #
+
+def acp_settings(server, **more):
+    """The person's settings, as `freehand acp` reads them: ACP itself chooses neither provider nor credential."""
+    sessions.write_settings({"api_base": server.url, "provider": "claude-agent", "api_key_env": "ACP_TEST_KEY",
+                             "model": "claude-sonnet-5-5", "session_titles": "off", "request_max_retries": 0,
+                             "stream_max_retries": 0, **more})
+
+
+@pytest.fixture
+def acp(native, tmp_path):
+    """ACP clients of this test, each a `freehand acp` process of its own, and the folder they work in."""
+    work = tmp_path / "project"
+    work.mkdir()
+    Path(os.environ["CLAUDE_CONFIG_DIR"]).mkdir(exist_ok=True)       # the person's own Claude Code directory
+    made = []
+
+    def connect():
+        made.append(Peer())
+        return made[-1]
+    yield SimpleNamespace(connect=connect, work=work)
+    for peer in made:
+        if peer.proc.poll() is None:
+            peer.close()
+
+
+def answered(peer, request, within=120):
+    return peer.until(lambda message: message.get("id") == request, within)
+
+
+def chunks(peer):
+    return "".join(update["content"]["text"] for update in updates(peer, "agent_message_chunk"))
+
+
+def sent(request):
+    """A request's conversation as Freehand sent it: without what Claude Code itself writes into one."""
+    return runtime_notes(request["messages"])[1]
+
+
+def in_flight():
+    """The adapter and the Claude Code of the call that is running, by Freehand's own record of it."""
+    record, = records()
+    return json.loads(record.read_text())["pid"], json.loads(record.with_suffix(".runtime").read_text())["pid"]
+
+
+def test_acp_runs_a_turn_through_claude_code_and_freehand_runs_the_tool(acp):
+    server = FakeAnthropic([[text("Checking."), bash(1, "printf acp-demo > result.txt; printf ran")],
+                            [text("Done ✓")], [text("Resumed.")]])
+    acp_settings(server)
+    try:
+        peer = acp.connect()
+        # Nothing to sign in to through ACP: the credential is the person's own setting, and ACP offers none.
+        assert peer.initialize()["authMethods"] == []
+        sid = peer.new(acp.work)
+        assert answered(peer, peer.prompt(sid, "write a file"))["result"] == {"stopReason": "end_turn"}
+        # The reply was streamed as it came, and the command was Freehand's to run, in the client's folder.
+        assert "Checking." in chunks(peer) and "Done ✓" in chunks(peer)
+        assert (acp.work / "result.txt").read_text() == "acp-demo"
+        call, = updates(peer, "tool_call")
+        assert call["kind"] == "execute" and call["rawInput"]["command"].startswith("printf acp-demo")
+        done = updates(peer, "tool_call_update")[-1]
+        assert done["toolCallId"] == call["toolCallId"] and done["status"] == "completed"
+        assert "ran" in done["content"][0]["content"]["text"]
+        # Two calls, one request each, with Freehand's prompt, its one tool, and the result it produced itself.
+        first, second = server.requests
+        for request in server.requests:
+            assert [tool["name"] for tool in request["tools"]] == ["bash"]
+            assert request["system"][-1]["text"].startswith("You are a coding agent.")
+            assert request["model"] == "claude-sonnet-5-5"
+        result, = [block for block in sent(second)[-1]["content"] if block["type"] == "tool_result"]
+        assert "ran" in json.dumps(result["content"]) and len(sent(first)) == 1
+        nothing_left_behind()
+        peer.close()
+        # Another ACP process loads the session and goes on from Freehand's transcript: nothing of Claude Code's.
+        resumed = acp.connect()
+        resumed.initialize()
+        resumed.request("session/load", {"sessionId": sid, "cwd": str(acp.work), "mcpServers": []})
+        assert updates(resumed, "user_message_chunk") and updates(resumed, "tool_call")
+        assert answered(resumed, resumed.prompt(sid, "continue"))["result"] == {"stopReason": "end_turn"}
+        assert "Resumed." in chunks(resumed)
+        assert [len(sent(request)) for request in server.requests] == [1, 3, 5]
+        assert set(server.paths) <= {"/v1/messages?beta=true"}
+        nothing_left_behind()
+    finally:
+        server.close()
+
+
+def test_acp_cancel_stops_claude_code_and_the_session_goes_on(acp):
+    held, arrived, release = held_reply([bash(1, "echo late >> log.txt")])
+    server = FakeAnthropic([held, [text("After the stop.")]])
+    acp_settings(server)
+    try:
+        peer = acp.connect()
+        peer.initialize()
+        sid = peer.new(acp.work)
+        waiting = peer.prompt(sid, "Do it.")
+        assert arrived.wait(60)
+        adapter_process, runtime = in_flight()
+        assert alive(runtime) and len(session_files(own_directory())) == 1
+        began = time.monotonic()
+        peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        assert answered(peer, waiting)["result"] == {"stopReason": "cancelled"}
+        took = time.monotonic() - began
+        release.set()
+        # Asked to leave, not killed after a wait: Claude Code is gone, the adapter is still there, nothing is left.
+        assert took < 5 and not alive(runtime) and alive(adapter_process)
+        nothing_left_behind()
+        assert not (acp.work / "log.txt").exists() and not updates(peer, "tool_call")
+        assert answered(peer, peer.prompt(sid, "Hello again."))["result"] == {"stopReason": "end_turn"}
+        assert "After the stop." in chunks(peer) and alive(adapter_process)
+        # The reply that was stopped is in no later request: the conversation is the two prompts.
+        assert len(server.requests) == 2 and "echo late" not in json.dumps(server.requests[1]["messages"])
+        assert {message["role"] for message in sent(server.requests[1])} == {"user"}
+        peer.close()
+        assert gone(adapter_process, 15)
+        nothing_left_behind()
+    finally:
+        release.set()
+        server.close()
+
+
+def test_an_acp_client_that_goes_away_during_a_reply_leaves_no_claude_code(acp):
+    held, arrived, release = held_reply([text("never read")])
+    server = FakeAnthropic([held])
+    acp_settings(server)
+    try:
+        peer = acp.connect()
+        peer.initialize()
+        peer.prompt(peer.new(acp.work), "Do it.")
+        assert arrived.wait(60)
+        adapter_process, runtime = in_flight()
+        assert alive(runtime)
+        peer.close()                                 # its input ends; it leaves by itself, with status 0
+        release.set()
+        assert gone(runtime, 15) and gone(adapter_process, 15)
+        nothing_left_behind()
+        assert len(server.requests) == 1
+    finally:
+        release.set()
+        server.close()
+
+
+def test_acp_sends_nothing_through_an_untested_claude_code_without_the_persons_approval(acp, tmp_path, monkeypatch):
+    server = FakeAnthropic([[text("Approved.")]])
+    acp_settings(server)
+    monkeypatch.setenv("FREEHAND_CLAUDE_CLI", versioned_claude(tmp_path, UNTESTED_VERSION))
+    try:
+        peer = acp.connect()
+        peer.initialize()
+        sid = peer.new(acp.work)
+        failed = answered(peer, peer.prompt(sid, "Say it."))
+        assert failed["error"]["code"] == -32603 and server.requests == [] and started(tmp_path) == []
+        # The protocol's error says nothing of the cause; the session's own log does, for the person.
+        log = (sessions.sessions_dir() / sid / "log" / "harness.log").read_text()
+        assert f"Claude Code {UNTESTED_VERSION} is not a version" in log and claude_turn.UNTESTED_SWITCH in log
+        peer.close()
+        nothing_left_behind()
+        monkeypatch.setenv(claude_turn.UNTESTED_SWITCH, UNTESTED_VERSION)
+        approved = acp.connect()
+        approved.initialize()
+        approved.request("session/load", {"sessionId": sid, "cwd": str(acp.work), "mcpServers": []})
+        assert answered(approved, approved.prompt(sid, "Say it."))["result"] == {"stopReason": "end_turn"}
+        assert "Approved." in chunks(approved) and len(server.requests) == 1
+    finally:
+        server.close()
+
+
+def test_acp_uses_the_sign_in_route_only_with_the_persons_switch(acp, tmp_path, monkeypatch):
+    sdk = pytest.importorskip("claude_agent_sdk")
+    if "session_on_disk" not in __import__("inspect").signature(sdk.single_inference).parameters:
+        pytest.skip("Needs the Claude Agent SDK whose single_inference() takes session_on_disk")
+    server = FakeAnthropic([[text("Hello from the plan.")]])
+    # The person's own settings name the sign-in; ACP has no argument and no method that would.
+    sessions.write_settings({"provider": "claude-agent", "auth": "claude_code", "model": "claude-sonnet-5-5",
+                             "session_titles": "off", "request_max_retries": 0, "stream_max_retries": 0})
+    monkeypatch.setenv("FREEHAND_CLAUDE_CLI", wrapped_claude(tmp_path, server.url))
+    monkeypatch.delenv(claude_turn.SIGN_IN_SWITCH, raising=False)
+    theirs = Path(os.environ["CLAUDE_CONFIG_DIR"])
+    try:
+        peer = acp.connect()
+        assert peer.initialize()["authMethods"] == []
+        sid = peer.new(acp.work)
+        refused = answered(peer, peer.prompt(sid, "Say hello."))
+        # Off: refused before a turn starts. Claude Code was not asked anything, and nothing went anywhere.
+        assert refused["error"]["code"] == -32000 and server.requests == []
+        for asked in ("runtime-started.jsonl", "status-asked.jsonl", "version-asked.jsonl"):
+            assert started(tmp_path, asked) == []
+        assert not updates(peer, "agent_message_chunk")
+        peer.close()
+        # With the person's switch in the environment `freehand acp` is started in, the same session runs.
+        monkeypatch.setenv(claude_turn.SIGN_IN_SWITCH, "1")
+        signed = acp.connect()
+        signed.initialize()
+        signed.request("session/load", {"sessionId": sid, "cwd": str(acp.work), "mcpServers": []})
+        assert answered(signed, signed.prompt(sid, "Say hello."))["result"] == {"stopReason": "end_turn"}
+        assert "Hello from the plan." in chunks(signed) and len(server.requests) == 1
+        # No key and no address were given to Claude Code, and its directory holds no session of Freehand's.
+        run, = started(tmp_path)
+        assert not [name for name in run["given"] if name.startswith("ANTHROPIC_")]
+        assert session_files(theirs) == [] and record_folder() == []
+        assert "example.invalid" not in json.dumps(signed.seen)
+    finally:
+        server.close()
+

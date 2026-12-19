@@ -288,6 +288,12 @@ def plan_state_text(agent: Agent) -> str:
             resets = claude_turn.moment(window.get("resets"))
             parts.append(f"{label} {window['used']:.0f}% used" + (
                 time.strftime(", resets %Y-%m-%d %H:%M", time.localtime(resets)) if resets else ""))
+    # The limits it keeps for one model, under its own name for the model.
+    for row in plan.get("models") if isinstance(plan.get("models"), list) else []:
+        if isinstance(row, dict) and isinstance(row.get("name"), str) and isinstance(row.get("used"), (int, float)):
+            resets = claude_turn.moment(row.get("resets"))
+            parts.append(f"{row['name']} {row['used']:.0f}% used" + (
+                time.strftime(", resets %Y-%m-%d %H:%M", time.localtime(resets)) if resets else ""))
     if plan.get("isUsingOverage") or plan.get("overageInUse"):
         parts.append("billed as extra usage")
     elif isinstance(plan.get("extraUsageEnabled"), bool):
