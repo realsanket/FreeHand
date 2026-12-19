@@ -129,7 +129,12 @@ def test_only_an_api_key_is_ever_given_to_claude_code(isolated, tmp_path, monkey
     with pytest.raises(providers.HTTPStatusError) as failure:
         agent.provider.send(agent, token, kind)
     assert failure.value.status == 401 and "no Claude sign-in is read or offered" in failure.value.body
-    assert "ANTHROPIC_API_KEY" in failure.value.body and via(agent).bridge is None
+    assert "No key was found in ANTHROPIC_API_KEY." in failure.value.body and via(agent).bridge is None
+    # Freehand sends a key to another address only when the config names it; then there is no variable to point at.
+    agent.cfg["api_key_env"] = None
+    with pytest.raises(providers.HTTPStatusError) as failure:
+        agent.provider.send(agent, None, "none")
+    assert failure.value.status == 401 and "No key was found" not in failure.value.body
 
 
 def test_the_adapter_gets_none_of_the_persons_claude_configuration(isolated, monkeypatch):

@@ -29,8 +29,7 @@ INSTALL = ("The claude_agent setting needs the Claude Agent SDK that has single_
            "environment, and the claude executable: see docs/claude-agent.md.")
 RESULTS_LAST = ("Claude Code adds a line of its own after tool results that no text follows, and the transcript "
                 "would not hold it. Keep status_line on while claude_agent is set.")
-NEEDS_KEY = ("Claude Code is given an Anthropic API key and nothing else: no Claude sign-in is read or offered. "
-             "Set {env}, or save a key with `freehand login anthropic`.")
+NO_SIGN_IN = "Claude Code is given an Anthropic API key and nothing else: no Claude sign-in is read or offered."
 # What would choose Claude Code's sign-in, endpoint or settings for it. Freehand names those itself, for each request.
 THEIRS = ("ANTHROPIC_", "CLAUDE_", "AWS_BEARER_TOKEN_BEDROCK")
 
@@ -205,9 +204,11 @@ class ClaudeTurn(providers.Anthropic):
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         body = self.body(agent)
         if not token or kind != "api_key":
-            env = providers.key_env(agent.cfg, self) or self.api_key_env
+            # Freehand's own words about where a key comes from follow this in what the person reads.
+            env = providers.key_env(agent.cfg, self)
+            message = (f"No key was found in {env}. " if env else "") + NO_SIGN_IN
             raise providers.HTTPStatusError(401, json.dumps({"error": {"type": "authentication_error",
-                                                                       "message": NEEDS_KEY.format(env=env)}}))
+                                                                       "message": message}}))
         agent.sending(body, "messages")
         agent._last_transport = "claude-agent-sdk"
         agent._last_wire = None                    # a prompt-cache keep-alive would be a request beside the runtime

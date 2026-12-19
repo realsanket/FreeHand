@@ -19,7 +19,8 @@ Put that in `~/.freehand/config.json` (see [config.md](config.md)); it applies t
   `github.com/realsanket/claude-agent-sdk-python`: install that checkout into the environment Freehand runs in,
   for example `uv pip install -e ../claude-agent-sdk-python`.
 
-Without the setting nothing changes: the provider does not import any of this.
+Without the setting nothing changes: the provider does not import any of this. With it, the model list is still
+read from the API directly with the same key; only the model requests go through Claude Code.
 
 ## What stays Freehand's, and what Claude Code adds
 
