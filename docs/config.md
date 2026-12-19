@@ -37,6 +37,7 @@ replaced by defaults and never written over.
 | `bash_timeout_s` | seconds | `120` | how long a command runs when the model does not say |
 | `cache_keepalive_s` | seconds | `240` | Anthropic cache refresh interval during commands; `0` or `null` disables it |
 | `cache_keepalive_max` | count or `null` | `null` | optional cap on refreshes per command |
+| `claude_agent` | boolean | `false` | `anthropic` only: send each model request through the Claude Code runtime, with the API key: see [claude-agent.md](claude-agent.md) |
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
 | `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |

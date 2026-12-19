@@ -1,14 +1,215 @@
-# Claude Agent (Hybrid / Experimental)
+# Claude through Claude Code (`claude_agent`)
 
-**Unregistered experiment.** Freehand does not register `claude-agent`. There is no login, model picker, default,
-CLI check, web, desktop or ACP connection for it. To use Claude with Freehand's editable transcript today, select
-the existing `anthropic` provider. Installing the Agent SDK does not change routing or billing.
+With the `claude_agent` setting, the `anthropic` provider sends each model request through the official Claude Code
+runtime (the Claude Agent SDK) instead of calling the Messages API itself. Freehand keeps the loop: Claude Code is
+started for one reply, is handed Freehand's whole conversation, sends it to the model once, and exits. The tool
+calls of the reply come back unexecuted and Freehand runs them, as with every other provider.
 
-The Python SDK can carry a tool request and its result. Claude Code still owns the conversation it sends, the
-permission checks, tool scheduling and continuation. Freehand cannot safely substitute its own loop using the
-public interfaces reviewed in [SDK 0.2.199][release].
+```json
+{"provider": "anthropic", "claude_agent": true}
+```
 
-## Hybrid session experiment
+Put that in `~/.freehand/config.json` (see [config.md](config.md)); it applies to new sessions. It needs:
+
+- an Anthropic API key, from `ANTHROPIC_API_KEY` or `freehand login anthropic`. **No Claude sign-in is read or
+  offered**: see [Authentication](#authentication);
+- the `claude` executable on `PATH`, or named by `FREEHAND_CLAUDE_CLI`. Checked with Claude Code 2.1.353;
+- the Claude Agent SDK that has `single_inference()` in Freehand's own Python environment (3.10+). That function
+  is not in a released SDK yet. It is on the branch `feat/harness-owned-turns` of
+  `github.com/realsanket/claude-agent-sdk-python`: install that checkout into the environment Freehand runs in,
+  for example `uv pip install -e ../claude-agent-sdk-python`.
+
+Without the setting nothing changes: the provider does not import any of this.
+
+## What stays Freehand's, and what Claude Code adds
+
+| | With `claude_agent` |
+| --- | --- |
+| Loop, turn limit, retries | Freehand's. One model request for each of Freehand's model calls; Claude Code is told to retry nothing |
+| Transcript | Freehand's `transcript.json`, edits included. Claude Code keeps no session: nothing is written under its configuration directory |
+| Tools | Freehand's declarations and Freehand's execution, with its hooks. Claude Code has no tool of its own and runs none |
+| System prompt | Freehand's, unchanged, as the third system block. Claude Code puts two blocks of its own before it: an attribution line and `You are a Claude agent, built on Anthropic's Claude Agent SDK.` |
+| Tool names | The model is offered `mcp__freehand__bash`, with Freehand's description and schema. The transcript keeps `bash` |
+| Compaction | Freehand's. Claude Code's own is switched off; an over-long request comes back as the API's error and Freehand compacts |
+| `max_output_tokens`, effort, `reasoning_summary` | Freehand's values reach the request |
+| Other request fields | Claude Code's: `metadata`, its `anthropic-beta` values, where the cache marks go, `temperature: 1` when thinking is off |
+| Stop, restart | Stopping kills the adapter and Claude Code with it. Every call starts from the transcript, so a lost process or a new Freehand process loses nothing |
+| Usage | The API's input, cache-read, cache-write and output tokens, priced by Freehand as for `anthropic` |
+
+Not available with the setting, and refused with a message rather than dropped: `request_extra`, `gateway`,
+`accounts`, `parallel_tool_calls: false`, any `auth` but the API key, and `status_line: false` (Claude Code adds a
+line of its own after tool results that no text follows; the status line is that text). The prompt-cache keep-alive
+is off, because it would be a request of Freehand's beside the runtime.
+
+A harness note that Freehand keeps as a `system` message goes to the model as user text: Claude Code takes no
+mid-conversation system message. Claude Code does not turn thinking off for Opus 5.5, Sonnet 5.5, Haiku 5.5 and
+the Fable models, whatever it is asked ([environment variables][env], `MAX_THINKING_TOKENS`).
+
+This is not a model-only provider and should not be described as one. Three things keep it from that:
+the two system blocks and the tool-name prefix above, which no documented switch removes (the attribution block
+alone has one, `CLAUDE_CODE_ATTRIBUTION_HEADER=0`, left at its default here); the import itself, which writes
+Claude Code's transcript format, an internal format ([session storage][storage] documents store entries as
+opaque); and the end of a reply that was cut off, described below.
+
+## How one call works
+
+1. [`Anthropic.send`](../src/freehand/runtime/providers.py) (line 1526) hands the call to
+   [`ClaudeTurn`](../src/freehand/runtime/claude_turn.py) when the setting is on. `ClaudeTurn.body` (line 182)
+   builds the request with `Anthropic.params`, so the messages, the tools and the prompt are the ones the direct
+   provider would send.
+2. A stdlib [`Bridge`](../src/freehand/runtime/claude_turn.py) (line 60) passes it as one JSON line to
+   `python -m freehand.claude_turn`, the [adapter](../src/freehand/claude_turn.py) that holds the SDK. It is the
+   counterpart of [`copilot_bridge.py`](../src/freehand/copilot_bridge.py), which imports history with
+   `history.import_conversation` (line 199) and asks for one turn with `max_tool_turns=1` (line 208).
+3. The adapter calls the SDK's `single_inference()`. It writes the conversation as transcript rows into an
+   in-memory session store, resumes that session with `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1` so that Claude Code
+   continues without a prompt, declares Freehand's tools on an in-process MCP server whose handlers refuse to
+   run, and sets `max_turns=1`, a `PreToolUse` hook and a permission callback that both deny, `--bare` and
+   `--no-session-persistence`.
+4. The reply is read from the raw stream events. Anything that is not exactly one reply to this conversation is
+   discarded with an error Freehand does not retry: a second model request, a tool that ran, a compaction, a
+   sub-agent, tool calls that differ between the stream and Claude Code's parsed message, repeated ids.
+
+`max_turns=1` limits Claude Code's loop, not its requests. What bounds the requests:
+
+| Claude Code would, by itself | What prevents it | Measured |
+| --- | --- | --- |
+| retry a failed request (10 times by default: 11 attempts for one 401) | `CLAUDE_CODE_MAX_RETRIES=0`; Freehand's own retry rules apply | 1 attempt for 400, 401, 500, 529 |
+| summarize an over-long conversation in requests of its own and answer the summary | `DISABLE_AUTO_COMPACT=1`, `DISABLE_COMPACT=1` | 1 request, the API's 400 returned |
+| retry a 400 without thinking blocks or pre-release fields | `CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1`, `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` | 1 request |
+| fall back to a non-streaming request | `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1` | 1 request |
+| ask the model to go on after `max_tokens`, or after a refusal | no documented switch: the adapter stops Claude Code when the stop reason arrives | 0 of 60 follow-ups sent |
+
+The last row is a race that the adapter has always won, not a guarantee. A reply that ends that way is returned
+without its tool calls, and Freehand handles it as it does for `anthropic`.
+
+## Measurements
+
+Claude Code 2.1.353, the SDK branch above, macOS, a scripted Messages API on the same machine, 2026-12-19.
+
+Imported conversations, one `single_inference()` call each:
+
+| Conversation | Model requests | Tools run | Sent as written | Time, starting Claude Code included |
+| --- | --- | --- | --- | --- |
+| a first message | 1 | 0 | yes | 0.13 s |
+| several turns of text | 1 | 0 | yes | 0.11 s |
+| a tool result, then a note | 1 | 0 | yes | 0.11 s |
+| parallel results after a signed thinking block | 1 | 0 | yes | 0.11 s |
+| an image, a failed result, an edited history | 1 | 0 | yes | 0.12 s |
+
+Without `--bare` each case was still one request, but Claude Code added `<system-reminder>` blocks of its own to
+the conversation: four when it ended with the person's text, one when it ended with tool results. That is why bare
+mode is not a choice here. In both modes Claude Code left no file in its configuration directory.
+
+How the user rows are cut decides whether Claude Code changes them. Tool results in a row of their own followed
+by one row with all the text arrive as written. Text spread over two rows gets a newline added to the first. A
+last row that holds results and text gets the newline and `Continue from where you left off.` after it. Results
+with nothing after them get that line too. The SDK writes only the first layout and reports the last case.
+
+From one disposable call to the next, the system blocks, the tools and the earlier messages were unchanged over
+three calls of a growing conversation (3, 5 and 7 messages), with cache marks on the second and third system block
+and the last message: the prompt cache has a stable prefix to read.
+
+Five ways to get a model's next action out of Claude Code, for a model that wants two commands and then answers:
+
+| Approach | Requests until the host has the action | Requests in all | Commands run by | Loop | History | Native tool calls |
+| --- | --- | --- | --- | --- | --- | --- |
+| one inference in a disposable runtime (this setting) | 1 | 2 | the host | host | host | yes, both |
+| a native call deferred by a hook | 1 | 1, stopped | nobody yet | Claude Code | Claude Code | yes, one pending |
+| validated structured output | 1 | 1 | the host | host | Claude Code within a run | no: JSON through a `StructuredOutput` tool |
+| MCP callback handoff ([the hybrid](#earlier-prototype-hybrid-session)) | not separable | 2 | the host, inside Claude Code's loop | Claude Code | Claude Code | yes |
+| a persistent session | 2 | 3 with a second prompt | the host, inside Claude Code's loop | Claude Code | Claude Code | yes |
+
+A JSON next action is not a tool call: it carries one action, no thinking block to replay and no call ids.
+Resuming a deferred call runs it inside Claude Code ([#1060][i1060], [#993][i993], [typescript #532][t532]).
+
+What reaches the request for Freehand's sampling settings:
+
+| Freehand asks for | On the wire |
+| --- | --- |
+| `max_output_tokens`, or the model's maximum | the same `max_tokens` (4096, 20000, 64000, 128000 checked) |
+| adaptive thinking with an effort | `thinking: {"type": "adaptive"}` and the same `output_config.effort` |
+| `reasoning_summary` | `thinking.display: "summarized"`; Claude Code then also sends a `context_management` that keeps all thinking |
+| no thinking (a model that predates adaptive thinking) | `thinking: {"type": "disabled"}` and `temperature: 1` |
+
+The TypeScript SDK (0.3.353) was checked as an isolated sidecar. It starts the same executable over the same
+protocol and offers no other way in: a `sessionStore` with `resume` gave the same single request and the same
+history; a row with `shouldQuery: false` can only add user text, which is joined to the next prompt; an assistant
+row over stdin is refused by Claude Code (`Expected message role 'user', got 'assistant'`). Its `toolAliases`
+option, which the Python SDK lacked ([#980][i980]), redirects a tool name the model emits to a host tool. It does
+not rename the tools the model is offered, so it does not remove the `mcp__freehand__` prefix.
+
+## Authentication
+
+Claude Code is given the API key Freehand resolved, the address from `api_base`, and a configuration directory of
+Freehand's own (`~/.freehand/claude-agent`). The adapter is started without any `ANTHROPIC_*` or `CLAUDE_*`
+variable of the person's environment, and bare mode reads no OAuth sign-in and no keychain. The person's own
+Claude Code settings, sessions, memory files and sign-in are neither read nor written, and a test holds that.
+
+There is no subscription route. Anthropic's [terms][legal] say that developers building on the Agent SDK "should
+use API key authentication", and that Anthropic "does not permit third-party developers to offer Claude.ai login
+into their own applications, or to route requests through Free, Pro, Max, or Ultra plan credentials on behalf of
+their users". The [SDK overview][overview] says the same "unless previously approved". Until Anthropic approves
+it for Freehand, [#349][issue] stays open, and this setting bills the API key like `anthropic` does.
+
+Freehand's shell runs outside Claude Code. A sandbox or permission rule that an organization manages for Claude
+Code does not govern it. Do not use the setting where such controls are required.
+
+## Requirements against the evidence
+
+| Requirement | Result | Why |
+| --- | --- | --- |
+| System prompt ownership | partly | Freehand's prompt is exact, after two blocks of Claude Code's |
+| Conversation source of truth | passed | the transcript is the only copy; every request equals it, block for block |
+| Agent loop ownership | passed | request counts equal Freehand's model calls in every test |
+| Tool execution | passed | no tool ran in Claude Code; unknown and built-in tool names are answered by Freehand |
+| Permissions and hooks | partly | Freehand's apply; Claude Code's managed controls do not reach Freehand's shell |
+| Structured history import | passed for text, images, tool calls and results, signed thinking | through an internal format; not for a `system` message in the conversation or a tail of bare tool results |
+| Inference boundaries | partly | observable on the stream and controlled by documented switches, except the cut-off reply |
+| Session recovery | passed | lost adapter, stop during a reply, stop during a command, new process |
+| Native tool execution | passed | none is authorized and none happens |
+| Subscription authentication | not authorized | see above; not built, not tested |
+| Compatibility across Claude Code versions | unverified | one version checked; the tests are the contract to run on an upgrade |
+| The live API | unverified | no test sends a request to a billed API |
+
+## What is in the SDK, and what is in Freehand
+
+In the SDK branch, because they need its transport, its session store and its control protocol:
+`single_inference()` and its errors (`_internal/single_inference.py`, the switches at line 99, the function at
+line 375), `conversation_to_session_entries()`, `import_conversation_to_store()` and `validate_conversation()`
+(`_internal/conversation_import.py`, the row layout at line 58), and the `tool_aliases` option (`types.py` line
+2852, sent in `initialize` at `_internal/query.py` line 615). They use what the SDK already had: the store-backed
+resume (`_internal/session_resume.py` line 142) and `--resume`, `--max-turns` and extra flags
+(`_internal/transport/subprocess_cli.py` lines 882, 825, 989). Nothing in Claude Code itself is changed, and a
+method added to the wrapper adds no feature to the runtime: every behavior above is the unmodified executable's.
+
+In Freehand: the setting, the request, the key and address, the retry rules, the stream display, the process
+handling. What upstream would have to add for this to stop depending on internals: a documented history import
+([#848][i848]), a documented single-inference mode that never continues a cut-off reply, and tool names without
+the prefix. [OpenCode's provider][opencode] made the other choice: Claude Code runs the loop there.
+
+## Tests
+
+```bash
+uv run pytest -q tests/test_claude_turn.py                     # 24 tests, need nothing else
+FREEHAND_TEST_CLAUDE_CLI="$(command -v claude)" uv run --with-editable ../claude-agent-sdk-python \
+  pytest -q tests/test_claude_turn.py                          # 37, with the official executable
+```
+
+The second form drives the unmodified executable against a [scripted Messages API](../tests/fake_providers.py)
+on this machine with a synthetic key. It checks, for every request the service receives: the prompt, the tools,
+the conversation block for block, the model, `max_tokens`, and that no text of Claude Code's own was sent. The
+cases cover parallel calls, tool names Freehand does not have, a cut-off reply and a refusal, retries, an
+overflow compacted by Freehand, an edited transcript, a lost adapter and a new process, stopping during a reply
+and during a command, moving between the direct provider and this one, usage, and the person's own Claude Code
+being left alone. The SDK branch has its own contract tests (`tests/test_single_inference_runtime.py`).
+
+## Earlier prototype: hybrid session
+
+This prototype predates the setting above and is kept as it was. Nothing registers it: there is no login, model
+picker, default, CLI check, web, desktop or ACP connection for it. It answers a different question: what if Claude
+Code keeps the loop and calls back into Freehand for each tool. It was written against the public interfaces of
+[SDK 0.2.199][release], and its tests pin that version.
 
 The hybrid design accepts Claude Code as the authority for continuation. It does not depend on importing
 Freehand history. The caller submits one new prompt per turn to a long-lived Python SDK client. Claude Code
@@ -103,6 +304,8 @@ first can start inference immediately. It has no documented operation to preload
 paired tool results without running them. Replaying a conversation as one user prompt changes its meaning.
 `import_session_to_store` [copies an existing Claude session][import] into storage. [Store entries][storage] must
 round-trip unchanged. Constructing them from Freehand messages or rewriting signed reasoning is outside that contract.
+The `claude_agent` setting constructs them all the same, and its tests are what say whether a Claude Code version
+still reads them as written. It never rewrites a reasoning block: those go back exactly as the model sent them.
 
 ### Persistent sessions
 
@@ -199,3 +402,9 @@ Any live check requires explicit authorization and a supported API key.
 [design]: https://github.com/Tarquinen/opencode/blob/claude-agent-provider/specs/v2/claude-agent-provider.md
 [issue]: https://github.com/microsoft/FreeHand/issues/349
 [gateway]: https://code.claude.com/docs/en/llm-gateway
+[env]: https://code.claude.com/docs/en/env-vars
+[i848]: https://github.com/anthropics/claude-agent-sdk-python/issues/848
+[i980]: https://github.com/anthropics/claude-agent-sdk-python/issues/980
+[i993]: https://github.com/anthropics/claude-agent-sdk-python/issues/993
+[i1060]: https://github.com/anthropics/claude-agent-sdk-python/issues/1060
+[t532]: https://github.com/anthropics/claude-agent-sdk-typescript/issues/532

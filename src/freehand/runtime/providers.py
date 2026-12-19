@@ -1506,7 +1506,25 @@ class Anthropic:
             params["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
         return params
 
+    _claude_agent: Any = None
+
+    def claude_agent(self) -> Any:
+        """This provider with the Claude Code runtime as the way to the model (the "claude_agent" setting)."""
+        if self._claude_agent is None:
+            try:
+                from . import claude_turn
+            except ImportError:
+                import claude_turn
+            self._claude_agent = claude_turn.ClaudeTurn()
+        return self._claude_agent
+
+    def close(self) -> None:
+        if self._claude_agent is not None:
+            self._claude_agent.close()
+
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
+        if agent.cfg.get("claude_agent"):
+            return self.claude_agent().send(agent, token, kind)
         try:
             import anthropic
         except ImportError:

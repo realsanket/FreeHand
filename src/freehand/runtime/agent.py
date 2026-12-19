@@ -213,6 +213,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "bash_timeout_s": 120,
     "cache_keepalive_s": 240,
     "cache_keepalive_max": None,
+    "claude_agent": False,
     "tool_output_max_chars": 40000,
     "image_max_bytes": 4000000,
     "status_line": True,
@@ -254,6 +255,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
                              "not make the next call write the whole context again; null or 0 = never",
         "cache_keepalive_max": "most refreshes during one command; null = as many as cost less than writing the "
                                "context again at the model's prices",
+        "claude_agent": "anthropic: send each model request through the official Claude Code runtime (Claude Agent "
+                        "SDK), one reply at a time, with the API key; the loop, the transcript and the tools stay "
+                        "Freehand's",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
