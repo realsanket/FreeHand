@@ -16,8 +16,8 @@ Put that in `~/.freehand/config.json` (see [config.md](config.md)); it applies t
 - the `claude` executable on `PATH`, or named by `FREEHAND_CLAUDE_CLI`. Checked with Claude Code 2.1.353;
 - the Claude Agent SDK that has `single_inference()` in Freehand's own Python environment (3.10+). That function
   is not in a released SDK yet. It is on the branch `feat/harness-owned-turns` of
-  `github.com/realsanket/claude-agent-sdk-python`: install that checkout into the environment Freehand runs in,
-  for example `uv pip install -e ../claude-agent-sdk-python`.
+  `github.com/realsanket/claude-agent-sdk-python`. From a checkout of Freehand, with that branch checked out
+  beside it: `uv run --with-editable ../claude-agent-sdk-python freehand`.
 
 Without the setting nothing changes: the provider does not import any of this. With it, the model list is still
 read from the API directly with the same key; only the model requests go through Claude Code.
