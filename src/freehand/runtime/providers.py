@@ -1235,6 +1235,9 @@ def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout:
     if vertex:
         return anthropic.AnthropicVertex(access_token=api_key, project_id=vertex["project"],
                                          region=vertex["location"], **{**kwargs, "base_url": vertex["root"]})
+    workspace = os.environ.get("ANTHROPIC_WORKSPACE_ID", "").strip()   # a key not scoped to one workspace (an organization's) names
+    if workspace:                                                       # the workspace on every request; Anthropic refuses it otherwise
+        kwargs["default_headers"] = {"anthropic-workspace-id": workspace}
     return anthropic.Anthropic(api_key=api_key, **kwargs)
 
 
