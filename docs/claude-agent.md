@@ -628,9 +628,10 @@ its standard input and output, with the official executable and the scripted API
 - a client that goes away during a reply: `freehand acp` leaves, and Claude Code and the adapter with it;
 - an untested Claude Code version: the prompt fails and nothing is sent; with the person's approval in the
   environment `freehand acp` was started in, it runs;
-- the sign-in route: `initialize` offers no authentication method, no ACP argument or method names the route, and
-  with the person's settings naming it the prompt is refused before Claude Code is asked anything. It runs only
-  when `FREEHAND_CLAUDE_SIGN_IN=1` is in the environment `freehand acp` was started in.
+- the sign-in route: `initialize` offers no authentication method and no ACP method names the route; the person's
+  settings name it, or the command line's `--auth claude_code` (on `freehand acp`, and on `freehand` itself for an
+  interactive or `-p` run). With the switch off the prompt is refused before Claude Code is asked anything: it runs
+  only when `FREEHAND_CLAUDE_SIGN_IN=1` is in the environment Freehand was started in.
 
 One thing a client does not get: ACP answers a refused or failed turn with a general error, for every provider
 (`Authentication required` when the credentials are not usable, which is also the answer while the sign-in switch

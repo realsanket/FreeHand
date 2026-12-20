@@ -275,3 +275,14 @@ def test_an_export_marks_a_plans_cost_as_an_estimate(home, key, tmp_path):
     assert ">Cost<" in shown["key"] and "$1.50" in shown["key"] and "≈$1.50" not in shown["key"]
     assert "Cost at API prices" in shown["sign-in"] and "≈$1.50" in shown["sign-in"]
     assert ui.PLAN_AUTH == ("chatgpt", "claude_code")
+
+
+def test_a_headless_run_names_claude_codes_sign_in_with_auth_and_the_switch_still_decides(home, tmp_path, monkeypatch, capsys):
+    # `freehand --provider claude-agent --auth claude_code -p TASK` (2026-12-20, Sanket's fork: the same option `freehand acp`
+    # has): the session asks for Claude Code's own sign-in, not a key, and with the switch off nothing is sent
+    work = tmp_path / "work"; work.mkdir(); monkeypatch.chdir(work)
+    sessions.set_trust(work, True)
+    rc = cli.main(["--provider", "claude-agent", "--auth", "claude_code", "--model", "claude-haiku-5-5", "-p", "say hi"])
+    said = capsys.readouterr()
+    assert rc != 0
+    assert "not a route Freehand offers" in said.err + said.out and "No Anthropic API key" not in said.err + said.out

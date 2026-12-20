@@ -645,7 +645,7 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     return rc
 
 
-VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
+VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env", "--auth"}
 
 
 def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
@@ -944,7 +944,8 @@ def cmd_acp(args: argparse.Namespace) -> int:
     from freehand import acp
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                   ("provider", args.provider), ("api_base", args.api_base),
-                                  ("api_key_env", args.api_key_env), ("auth", getattr(args, "acp_auth", None))) if v}
+                                  ("api_key_env", args.api_key_env),
+                                  ("auth", getattr(args, "acp_auth", None) or getattr(args, "session_auth", None))) if v}
     return acp.run(overrides)
 
 
@@ -1249,6 +1250,9 @@ def main(argv: list[str] | None = None) -> int:
                              "(--api-base)")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
+    parser.add_argument("--auth", dest="session_auth", choices=("auto", "none", "chatgpt", "claude_code", "google"),
+                        help="how this session signs in (claude_code: Claude Code's own sign-in, with --provider claude-agent; "
+                             "it runs only with FREEHAND_CLAUDE_SIGN_IN=1, see docs/claude-agent.md)")
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
@@ -1378,7 +1382,8 @@ def main(argv: list[str] | None = None) -> int:
     cwd = Path.cwd()
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
-                                    ("api_key_env", args.api_key_env), ("auth", getattr(args, "acp_auth", None))) if v}
+                                    ("api_key_env", args.api_key_env),
+                                  ("auth", getattr(args, "acp_auth", None) or getattr(args, "session_auth", None))) if v}
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)

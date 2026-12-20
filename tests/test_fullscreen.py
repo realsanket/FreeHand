@@ -115,6 +115,7 @@ def test_a_task_after_freehand_is_the_first_message(tmp_path, isolated_home):
     (["sessions", "--all"], ["sessions", "--all"], None),
     (["--resume", "2026"], ["--resume", "2026"], None),
     (["-p", "task"], ["-p", "task"], None),
+    (["--auth", "claude_code", "fix it"], ["--auth", "claude_code"], "fix it"),
 ])
 def test_the_first_word_that_is_no_command_is_the_message(argv, rest, first):
     from freehand import cli
