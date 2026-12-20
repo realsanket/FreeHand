@@ -944,7 +944,7 @@ def cmd_acp(args: argparse.Namespace) -> int:
     from freehand import acp
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                   ("provider", args.provider), ("api_base", args.api_base),
-                                  ("api_key_env", args.api_key_env)) if v}
+                                  ("api_key_env", args.api_key_env), ("auth", getattr(args, "acp_auth", None))) if v}
     return acp.run(overrides)
 
 
@@ -1325,7 +1325,10 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("arguments", nargs="?", default="{}")
     for x in (t, c):
         x.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the server (default 120)")
-    sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
+    acp_parser = sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients")
+    acp_parser.add_argument("--auth", dest="acp_auth", choices=("auto", "none", "chatgpt", "claude_code", "google"),
+                            help="how new sessions sign in (claude_code: Claude Code's own sign-in, with claude-agent)")
+    acp_parser.set_defaults(func=cmd_acp)
     p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")
     p.add_argument("--no-open", action="store_true", help="print the address instead of opening a browser")
@@ -1375,7 +1378,7 @@ def main(argv: list[str] | None = None) -> int:
     cwd = Path.cwd()
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
-                                    ("api_key_env", args.api_key_env)) if v}
+                                    ("api_key_env", args.api_key_env), ("auth", getattr(args, "acp_auth", None))) if v}
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)
