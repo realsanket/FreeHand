@@ -604,7 +604,7 @@ Surface by surface:
 | Surface | State |
 | --- | --- |
 | Command line | `--provider claude-agent` and settings; `freehand models` and `freehand check` list models by the route; `freehand login anthropic` is the key. No option names the sign-in |
-| Terminal interface | the service is named `Anthropic API (Claude Code)` or `Claude Code sign-in`, and the credential as it is for other providers; `/usage` adds the plan line; `/model` lists by the route |
+| Terminal interface | the service is named `Anthropic API (Claude Code)` or `Claude Code sign-in`, and the credential as it is for other providers; `/usage` adds the plan line; `/model` lists by the route. `/provider` offers `Claude Code sign-in` only when `FREEHAND_CLAUDE_SIGN_IN=1` is set, moves that one session to it, and saves nothing: the settings and the saved connections never name the sign-in |
 | Web interface | the provider is among those a connection can name, with a key ("Anthropic Messages via Claude Code (official SDK, API key)"). The sign-in cannot be chosen or saved there; settings written by hand for it are shown, with no credential listed |
 | Desktop | no provider code of its own: it shows the web interface. The packaged runtime (`desktop/scripts/bundle-cli.sh`) bundles neither the Agent SDK nor Claude Code, so the provider can work there only when the backend's Python environment has the SDK and `claude` is installed, and otherwise the first request says what is missing. Not tried in a packaged build |
 | ACP | sessions are created from the same settings, so a default of `claude-agent` applies; ACP itself has no provider or model choice and offers no sign-in: see [ACP](#acp) |

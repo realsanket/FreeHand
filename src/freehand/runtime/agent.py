@@ -965,7 +965,8 @@ class Agent:
         self._last_wire, self._keepalive_off = None, False
         self.edited_pending = False
         if before:
-            if {old, provider} != {_providers.ANTHROPIC, _providers.CLAUDE_AGENT}:
+            # The same API at another address (another of the person's connections) converts nothing either.
+            if old != provider and {old, provider} != {_providers.ANTHROPIC, _providers.CLAUDE_AGENT}:
                 self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
                                   f"{self.h / 'transcript.json'} was converted to the "
                                   f"{_providers.FORMAT_NAMES.get(provider, provider)} API format; earlier reasoning "

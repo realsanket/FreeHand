@@ -200,7 +200,8 @@ run the benchmarks with Freehand.
 | Any OpenAI-compatible Chat Completions API | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
 | A gateway such as LiteLLM, for GPT, Claude and Gemini behind one key | [docs/gateway.md](docs/gateway.md) |
 
-`/model` switches the model, and the provider with it, in a running session.
+`/model` switches the model, and the provider with it, in a running session. `/provider` moves a running session to
+another of your connections or sign-ins, then lists that one's models.
 
 ## Security
 

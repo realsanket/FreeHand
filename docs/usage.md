@@ -90,6 +90,7 @@ sharing.
 | Command | What it does |
 |---|---|
 | `/model`, `/effort`, `/thinking`, `/theme`, `/resume` | arrow-key pickers; `/model` also takes a name it does not list |
+| `/provider` | move this session to another of your connections or sign-ins, then pick one of its models: the conversation goes along, `/new` stays with the pick, and nothing is saved for later runs |
 | `/theme auto` | follow terminal appearance where supported; run again to recheck the background |
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |

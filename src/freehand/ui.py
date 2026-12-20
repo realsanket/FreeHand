@@ -68,6 +68,7 @@ COMMAND_GROUPS = [
     }),
     ("Model", {
         "/model": "switch the model",
+        "/provider": "move this session to another provider, then pick one of its models",
         "/effort": "reasoning effort, among those the model takes",
         "/usage": "this session's tokens and cost (and your ChatGPT plan's page)",
     }),
@@ -2640,6 +2641,8 @@ class Interactive:
             plan = plan_state_text(self.agent)
             if plan:                                 # what Claude Code said with its last reply, and no more
                 self.say(plan, "dim")
+        elif cmd == "/provider":
+            self.pick_provider()
         elif cmd == "/login":
             self.login()
         elif cmd == "/logout":
@@ -2651,6 +2654,76 @@ class Interactive:
         elif cmd == "/copy":
             self.copy(arg)
         return None
+
+    def pick_provider(self) -> None:
+        """/provider: move this session to another of the person's connections, and to one of its models. Nothing is
+        saved: what a later run starts with stays what /login and the settings chose."""
+        offered = connections.choices()
+        for item in offered:                            # named as the sidebar names it
+            if service_text(item["config"]) == CLAUDE_CODE_SIGN_IN:
+                item["name"] = CLAUDE_CODE_SIGN_IN
+        at = next((i for i, item in enumerate(offered) if connections.serves(item["config"], self.agent.cfg)), None)
+        rows = [(item["name"], "current" if i == at else "" if item["ready"] else "not set up: /login")
+                for i, item in enumerate(offered)]
+        pick = self.select("Provider", rows, initial=at or 0, filterable=False,
+                           subtitle="For this session and the ones /new starts · its models are listed next")
+        if pick is None:
+            return
+        if pick == at:
+            self.command("/model")                      # the provider it has: only the model is picked
+            return
+        chosen = offered[pick]
+        if not chosen["ready"]:
+            self.say(f"{chosen['name']} is not set up: /login signs in or saves its key.", "err")
+            return
+        cfg = connections.config_for(chosen["config"], self.cwd, chosen["id"])
+        try:
+            done, models = self.wait("Listing the models", lambda: offered_models(cfg))
+        except Exception as exc:  # noqa: BLE001
+            self.say(connections.discovery_error(exc)[1], "err")
+            return
+        if not done:
+            return
+        model = str(cfg.get("model") or "")
+        if models:
+            picked = self.select(f"Model · {chosen['name']}", [(name, "") for name in models],
+                                 initial=models.index(model) if model in models else 0,
+                                 subtitle="type a name the list does not have to use it",
+                                 typed=("Use “{}”", "a name the service did not list"))
+            if picked is None:
+                return
+            model = picked if isinstance(picked, str) else models[picked]
+        if not model:
+            self.say(f"{chosen['name']} listed no model and names none.", "err")
+            return
+        self.use_connection(chosen, model)
+        if model not in models:                         # a typed name is in /model's list from here on
+            self.model_cache[(self.agent.cfg.get("provider"), self.agent.cfg.get("api_base"))] = [*models, model]
+
+    def use_connection(self, chosen: dict[str, Any], model: str) -> None:
+        settings = connections.session_settings(chosen["config"], self.cwd, model, chosen["id"])
+        provider, before, had_items = settings.pop("provider"), self.agent.provider.name, bool(self.agent.items)
+        effort = self.agent.cfg.get("reasoning_effort")
+        del settings["model"]
+        try:                                            # another API changes the transcript's format
+            self.agent.switch_api(model, provider, **settings)
+        except ValueError as exc:
+            self.say(str(exc), "err")
+            return
+        moved = {"provider": provider, "model": model, **settings}
+        for key, value in moved.items():
+            self.set_session_config(key, value)
+        self.overrides.update(moved)                    # /new stays with the pick, as it does after --provider
+        self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
+        if had_items and before != provider and {before, provider} != {providers.ANTHROPIC, providers.CLAUDE_AGENT}:
+            self.say(f"Switched to the {providers.FORMAT_NAMES[provider]} API; the transcript was converted and "
+                     "earlier reasoning left out.", "dim")
+        offered = session.model_efforts(self.agent.cfg)
+        if self.agent.cfg.get("reasoning_effort") != effort and offered:
+            self.say(f"Reasoning effort: {effort_label(effort, offered)} → "
+                     f"{effort_label(self.agent.cfg.get('reasoning_effort'), offered)} "
+                     f"({model} takes {efforts_text(offered)})", "dim")
+        self.say(f"Provider: {chosen['name']} · model: {model}")
 
     def permissions(self) -> dict[str, Any]:
         """The boundary this session runs in, for a session that takes its place (/new, a new sign-in)."""
