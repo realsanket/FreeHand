@@ -1397,6 +1397,13 @@ class Agent:
         rate = self._rates(inp)
         m = self.meta
         reported_cost = u.get("cost_usd")
+        credits = u.get("copilot_credits")             # GitHub Copilot's own measure of the call: AI credits (copilot_bridge)
+        credits = float(credits) if isinstance(credits, (int, float)) and not isinstance(credits, bool) else None
+        if credits is not None:
+            m["copilot_credits"] = round(m.get("copilot_credits", 0.0) + credits, 6)
+            if u.get("copilot_credits_status") not in (None, "complete"):
+                m["copilot_credits_status"] = u["copilot_credits_status"]
+        extra = {"copilot_credits": round(credits, 6)} if credits is not None else {}
         if rate:
             plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
             cost = (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
@@ -1423,7 +1430,7 @@ class Agent:
             m["cache_keepalives"] = m.get("cache_keepalives", 0) + 1
             m["cache_keepalive_cost_usd"] = round(m.get("cache_keepalive_cost_usd", 0.0) + cost, 6)
             self.journal("cache_keepalive", ok=True, hit=hit, input_tokens=inp, cached_tokens=cached,
-                         cache_write_tokens=written, output_tokens=out, cost_usd=round(cost, 6) if has_cost else None)
+                         cache_write_tokens=written, output_tokens=out, cost_usd=round(cost, 6) if has_cost else None, **extra)
             return
         m["model_calls"] += 1
         context = resp.get("_provider_context_tokens") if self.cfg.get("provider") == _providers.COPILOT else None
@@ -1435,7 +1442,7 @@ class Agent:
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
-                     latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
+                     latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"), **extra)
 
     def compaction_event(self, kind: str, **fields: Any) -> None:
         self.journal(kind, **fields)
@@ -1712,6 +1719,8 @@ class Agent:
     def status_line(self) -> str:
         m = self.meta
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
+        if m.get("copilot_credits") is not None:
+            cost += f" | {m['copilot_credits']:,.2f} Copilot credits"
         window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
         used = m["last_context_tokens"]
         if self.cfg.get("provider") == _providers.COPILOT and self.context_est is not None:

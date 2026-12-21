@@ -105,3 +105,15 @@ def test_plan_sign_in_cost_is_labelled_as_api_equivalent(tmp_path):
     assert "≈$0.42 at API prices" in ui.status_text(agent)
     agent.meta["auth"] = "api_key"
     assert "· $0.42" in ui.status_text(agent) and "API prices" not in ui.status_text(agent)
+
+
+def test_copilot_credits_add_up_and_show_in_the_status_line(tmp_path):
+    mod = load_runtime(tmp_path / "s")
+    agent = mod.Agent(tmp_path / "s")
+    agent.cfg.update(model="gpt-6.2-sol")
+    agent.account({"usage": {**usage(1_000, out=10), "copilot_credits": 1.5, "copilot_credits_status": "complete"}})
+    agent.account({"usage": {**usage(1_000, out=10), "copilot_credits": 2.25}})
+    assert agent.meta["copilot_credits"] == pytest.approx(3.75) and "copilot_credits_status" not in agent.meta
+    assert "3.75 Copilot credits" in agent.status_line()
+    other = charge(tmp_path / "o", "gpt-6.1-sol", usage(100, out=1))
+    assert "copilot_credits" not in other                           # a call that is not Copilot's has none

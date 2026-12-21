@@ -712,3 +712,16 @@ def test_copilot_status_includes_new_tool_output_without_billing_it(tmp_path, mo
     status = seen[1][-1]["content"]
     assert "context 151," in status and "/ 200,000 tokens" in status
     assert agent.meta["input_tokens"] == 60
+
+
+def test_the_copilot_credits_of_a_call_are_kept():
+    """GitHub Copilot reports what a call cost on the plan: AI credits (copilotUsage.totalNanoAiu, billionths of a credit)"""
+    turn = copilot_bridge.Turn(lambda e: None)
+    turn.event({"type": "assistant.turn_start"})
+    turn.event({"type": "assistant.usage", "data": {"inputTokens": 31594, "outputTokens": 115, "cacheWriteTokens": 31590,
+                                                     "copilotUsage": {"totalNanoAiu": 16026600000}, "aiCreditsStatus": "complete"}})
+    assert turn.usage["copilot_credits"] == pytest.approx(16.0266) and turn.usage["copilot_credits_status"] == "complete"
+    turn = copilot_bridge.Turn(lambda e: None)
+    turn.event({"type": "assistant.turn_start"})
+    turn.event({"type": "assistant.usage", "data": {"inputTokens": 2, "outputTokens": 1}})
+    assert "copilot_credits" not in turn.usage                     # none reported: none invented

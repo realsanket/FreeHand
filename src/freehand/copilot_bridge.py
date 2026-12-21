@@ -114,6 +114,13 @@ class Turn:
                           "output_tokens": data.get("outputTokens") or 0,
                           "input_tokens_details": {"cached_tokens": data.get("cacheReadTokens") or 0,
                                                    "cache_write_tokens": data.get("cacheWriteTokens") or 0}}
+            # What the call cost on the Copilot plan, as Copilot reports it: AI credits (copilotUsage.totalNanoAiu, in
+            # billionths of a credit) and whether the amount covers the call (aiCreditsStatus).
+            nano = (data.get("copilotUsage") or {}).get("totalNanoAiu")
+            if isinstance(nano, (int, float)) and not isinstance(nano, bool):
+                self.usage["copilot_credits"] = nano / 1e9
+            if data.get("aiCreditsStatus"):
+                self.usage["copilot_credits_status"] = str(data["aiCreditsStatus"])
             self.finish = data.get("finishReason") or ""
             self.refusal = bool(data.get("contentFilterTriggered")) or self.finish == "content_filter"
         elif kind == "session.error":
