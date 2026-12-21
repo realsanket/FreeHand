@@ -1404,6 +1404,11 @@ class Agent:
             if u.get("copilot_credits_status") not in (None, "complete"):
                 m["copilot_credits_status"] = u["copilot_credits_status"]
         extra = {"copilot_credits": round(credits, 6)} if credits is not None else {}
+        plan = u.get("claude_plan")                     # how full the Claude plan was after the call (claude_turn)
+        if isinstance(plan, dict) and plan:
+            m.setdefault("claude_plan_first", plan)    # the first the session saw, and the latest: what it used between
+            m["claude_plan"] = plan
+            extra["claude_plan"] = plan
         if rate:
             plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
             cost = (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
@@ -1721,6 +1726,10 @@ class Agent:
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
         if m.get("copilot_credits") is not None:
             cost += f" | {m['copilot_credits']:,.2f} Copilot credits"
+        windows = (m.get("claude_plan") or {}).get("windows") or {}
+        said = [f"{label} {windows[k]['used']:g}%" for k, label in (("five_hour", "5h"), ("seven_day", "week")) if k in windows]
+        if said:
+            cost += " | Claude plan " + " · ".join(said)
         window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
         used = m["last_context_tokens"]
         if self.cfg.get("provider") == _providers.COPILOT and self.context_est is not None:

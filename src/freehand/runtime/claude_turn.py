@@ -571,6 +571,25 @@ def results_last(messages: list[dict[str, Any]]) -> bool:
             and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content))
 
 
+def plan_snapshot(plan: Any) -> dict[str, Any] | None:
+    """How full the Claude plan's windows are, as Claude Code said with a reply on its own sign-in: the five-hour window
+    and the week (percent used and when each resets), each limit it keeps for one model (by the name it shows), and
+    whether extra usage is on. Kept with each model call, so a session shows how much of the plan it used. None when
+    Claude Code said nothing of the plan (the key route)."""
+    if not isinstance(plan, dict):
+        return None
+    windows = {name: w for name, w in (plan.get("windows") or {}).items() if isinstance(w, dict) and "used" in w}
+    models = [m for m in (plan.get("models") or []) if isinstance(m, dict) and m.get("name") and "used" in m]
+    if not windows and not models:
+        return None
+    out: dict[str, Any] = {"windows": windows}
+    if models:
+        out["models"] = models
+    if isinstance(plan.get("extraUsageEnabled"), bool):
+        out["extra_usage"] = plan["extraUsageEnabled"]
+    return out
+
+
 class ClaudeTurn(providers.Anthropic):
     """The Anthropic provider's transcript, tools and request; Claude Code's runtime as the way to the model."""
 
@@ -720,9 +739,13 @@ class ClaudeTurn(providers.Anthropic):
             agent.log(UNTESTED.format(version=version))
         stop = data.get("stop_reason")
         details = {"reason": stop}
+        usage = self.usage(data)
+        snapshot = plan_snapshot(plan)
+        if snapshot:
+            usage["claude_plan"] = snapshot              # how full the plan's windows were after this call (agent.account)
         return {"output": data.get("content") or [], "model": data.get("model"), "stop_reason": stop,
                 "status": "incomplete" if stop in ("max_tokens", "model_context_window_exceeded") else "completed",
                 "incomplete_details": details if stop in ("max_tokens", "refusal", "model_context_window_exceeded")
                 else None,
                 "refusal": {"type": "refusal"} if stop == "refusal" else None,
-                "input_transformations": None, "usage": self.usage(data)}
+                "input_transformations": None, "usage": usage}

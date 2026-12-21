@@ -212,8 +212,12 @@ WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
 
 
 def used_of(window: Any) -> dict | None:
-    """How full one window of the usage report is and when it resets, when it says how full."""
-    used = window.get("utilization") if isinstance(window, dict) else None
+    """How full one window of the usage report is and when it resets, when it says how full: to a tenth of a percent
+    when Claude Code says so (utilization_precise), else its whole percent."""
+    used = None
+    if isinstance(window, dict):
+        precise = window.get("utilization_precise")
+        used = precise if isinstance(precise, (int, float)) and not isinstance(precise, bool) else window.get("utilization")
     if not isinstance(used, (int, float)) or isinstance(used, bool):
         return None
     resets = window.get("resets_at")

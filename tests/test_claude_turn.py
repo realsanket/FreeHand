@@ -1123,7 +1123,8 @@ def test_adapter_reads_the_plans_windows_from_claude_codes_usage_report():
                                 "seven_day": {"used": 19.5}},
                     # The limits it keeps for one model, under its own name for the model; a row that names none
                     # or says nothing of how full it is, is left out.
-                    "models": [{"name": "Fable", "used": 40, "resets": "2026-12-21T09:00:00.000000+00:00"},
+                    # to a tenth of a percent when Claude Code says so (utilization_precise, 2026-12-21)
+                    "models": [{"name": "Fable", "used": 40.2, "resets": "2026-12-21T09:00:00.000000+00:00"},
                                {"name": "Opus 5.5", "used": 7.5}],
                     "extraUsageEnabled": False}
     # The windows it keeps for other products are not read: nothing says they count a request made this way.
@@ -3175,3 +3176,14 @@ def test_acp_uses_the_sign_in_route_only_with_the_persons_switch(acp, tmp_path, 
     finally:
         server.close()
 
+
+def test_each_reply_keeps_how_full_the_claude_plan_was():
+    """2026-12-21 (Sanket: "I don't want only how much dollar it consume"): with each reply on Claude Code's own sign-in,
+    how full the plan's windows were, so a session shows how much of the plan it used; nothing on the key route"""
+    plan = adapter.plan_of(None, REPORT)
+    snap = claude_turn.plan_snapshot(plan)
+    assert snap == {"windows": {"five_hour": {"used": 48, "resets": "2026-12-19T18:00:00Z"}, "seven_day": {"used": 19.5}},
+                    "models": [{"name": "Fable", "used": 40.2, "resets": "2026-12-21T09:00:00.000000+00:00"},
+                               {"name": "Opus 5.5", "used": 7.5}], "extra_usage": False}
+    assert claude_turn.plan_snapshot({}) is None and claude_turn.plan_snapshot(None) is None
+    assert claude_turn.plan_snapshot({"status": "allowed"}) is None          # a limit state alone says nothing of how full
