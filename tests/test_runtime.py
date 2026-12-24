@@ -402,19 +402,129 @@ def test_bash_timeout_kills_process_group(tmp_path):
 
 
 def test_the_model_views_an_image_by_adding_it_to_the_transcript(tmp_path):
-    """No view_image tool: the model adds the image to transcript.json and the next request carries it."""
-    srv = FakeResponses([[call("bash", 1, command=IMAGE_INTO_TRANSCRIPT)], [say("seen")]])
+    """Reappending the same screenshot keeps the reasoning prefix from each tool round."""
+    srv = FakeResponses([[call("bash", 1, command=IMAGE_INTO_TRANSCRIPT)],
+                         [call("bash", 2, command=IMAGE_INTO_TRANSCRIPT)],
+                         [say("seen")]])
     try:
         h = make_session(tmp_path, srv.url)
         (tmp_path / "work" / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
-    parts = [c for i in srv.requests[1]["input"] if isinstance(i.get("content"), list) for c in i["content"]]
-    assert any(c.get("type") == "input_image" and c["image_url"].startswith("data:image/png;base64,") for c in parts)
-    assert meta(h)["transcript_edits"] == 1 and meta(h)["status"] == "done"
+    inputs = [request["input"] for request in srv.requests]
+    assert len(inputs) == 3
+    images = []
+    for i, (previous, sent) in enumerate(zip(inputs, inputs[1:])):
+        assert sent[:len(previous)] == previous
+        reasoning, tool_call, tool_result, image = sent[len(previous):len(previous) + 4]
+        assert reasoning["type"] == "reasoning" and reasoning["encrypted_content"] == f"enc{i}"
+        assert tool_call["type"] == "function_call" and tool_call["call_id"] == f"call_bash_{i + 1}"
+        assert tool_result["type"] == "function_call_output" and tool_result["call_id"] == tool_call["call_id"]
+        assert image["role"] == "user" and image["content"][0]["type"] == "input_image"
+        images.append(image["content"][0]["image_url"])
+    assert images[0] == images[1] and images[0].startswith("data:image/png;base64,")
+    assert meta(h)["transcript_edits"] == 2 and meta(h)["status"] == "done"
     edits = [json.loads(ln) for ln in (h / "log" / "journal.jsonl").read_text().splitlines() if '"transcript_edit"' in ln]
-    assert [e["viewed"] for e in edits] == [[{"kb": 0, "w": 0, "h": 0}]]     # an image viewed, not a context edit
+    assert [e["viewed"] for e in edits] == [[{"kb": 0, "w": 0, "h": 0}], None]
+
+
+@pytest.mark.parametrize("length, edit", [(400, "append"), (401, "append"), (10, "mixed"), (10, "rewrite")])
+def test_image_order_depends_on_the_edit_not_the_caption_limit(tmp_path, length, edit):
+    h = tmp_path / "session"
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    first = {"role": "user", "content": "check the screenshot"}
+    agent.items = [first]
+    agent.save_transcript()
+    tail = {"type": "reasoning", "id": "rs_1"}
+    agent.items.append(tail)
+    image = {"role": "user", "content": [{"type": "input_text", "text": "x" * length},
+                                        {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]}
+    note = {"role": "user", "content": "separate message"}
+    edited = {"append": [first, image], "mixed": [first, note, image], "rewrite": [note, image]}[edit]
+    (h / "transcript.json").write_text(json.dumps({"items": edited}))
+    agent.load_transcript_if_edited(when="mid-turn")
+    if edit == "append":
+        assert agent.items == [first, tail, image]
+        event = json.loads((h / "log" / "journal.jsonl").read_text().splitlines()[-1])
+        assert (event["viewed"] is not None) == (length == 400)
+    else:
+        assert agent.items == edited + [tail]
+
+
+@pytest.mark.parametrize("empty", [False, True], ids=["tool-call", "empty-retry"])
+def test_rejected_reasoning_from_input_transformations_is_pruned_from_transcript(tmp_path, empty):
+    """Reasoning items removed by the API via input_transformations are dropped from transcript.json and later calls."""
+    seen: list[dict] = []
+    rewrite_cmd = "\n".join([
+        "python3 - <<'PY'",
+        "import json, os",
+        "from pathlib import Path",
+        "p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'",
+        "t = json.loads(p.read_text())",
+        "t['items'][0]['content'] = [{'type': 'input_text', 'text': 'shortened task'}]",
+        "p.write_text(json.dumps(t))",
+        "PY",
+    ])
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            k = len(seen)
+            seen.append(body)
+            if k == 0:
+                out = [
+                    {"type": "reasoning", "id": "rs_0", "summary": [], "encrypted_content": "enc_0"},
+                    call("bash", 1, command=rewrite_cmd),
+                ]
+                xform = None
+            elif k == 1:
+                out = [] if empty else [
+                    {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc_1"},
+                    call("bash", 2, command="true"),
+                ]
+                xform = [{"type": "reasoning", "id": "rs_0", "action": "removed", "reason": "prefix_mismatch"}]
+            elif k == 2:
+                out = [
+                    {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "enc_2"},
+                    call("bash", 3, command="true"),
+                ]
+                xform = None
+            else:
+                out = [
+                    {"type": "reasoning", "id": "rs_3", "summary": [], "encrypted_content": "enc_3"},
+                    say("finished"),
+                ]
+                xform = None
+            resp = {
+                "id": f"resp_{k}", "status": "completed", "model": "gpt-6.3-astra", "output": out,
+                "usage": {"input_tokens": 1000 + k, "input_tokens_details": {"cached_tokens": 0},
+                          "output_tokens": 20, "output_tokens_details": {"reasoning_tokens": 10}},
+            }
+            if xform:
+                resp["input_transformations"] = xform
+            reply(self, 200, resp)
+
+    server, url = serve(Handler)
+    try:
+        h = make_session(tmp_path, url, stream=False)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert len(seen) == 4
+    r = [[it["encrypted_content"] for it in req["input"] if it.get("type") == "reasoning"] for req in seen]
+    retained = [] if empty else ["enc_1"]
+    assert r == [[], ["enc_0"], retained, [*retained, "enc_2"]]
+    saved_r_ids = [it.get("id") for it in transcript(h) if it.get("type") == "reasoning"]
+    assert saved_r_ids == (["rs_2", "rs_3"] if empty else ["rs_1", "rs_2", "rs_3"])
+    events = [json.loads(ln) for ln in (h / "log" / "journal.jsonl").read_text().splitlines()]
+    assert any(e.get("kind") == "input_transformations" and e["entries"][0]["id"] == "rs_0" for e in events)
 
 
 def test_a_tool_that_raises_answers_the_model_instead_of_crashing(tmp_path):

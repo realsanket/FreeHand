@@ -16,11 +16,11 @@ from typing import Any
 
 from freehand import __version__, safepath
 from freehand.runtime import agent as runtime
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, osutil, providers
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
-SOURCE = "git+https://github.com/microsoft/FreeHand"     # where install.sh builds it from; not on PyPI yet
+SOURCE = "git+https://github.com/microsoft/FreeHand"
 CHECK_MODEL = "gpt-6.1-sol"          # live checks use this model by default, not the benchmark model (gpt-6-astra)
 # `freehand login <service>` saves an API key under the variable the provider reads it from.
 KEY_SERVICES = {
@@ -378,8 +378,19 @@ def cmd_models(args: argparse.Namespace) -> int:
         else:
             print("Catalog sync is disabled (`model_catalog_url` is empty/null) or returned no entries.")
         return 0
-    settings, gw = session.load_settings(), None if args.provider else session.gateway()
+    settings, gw = providers.migrated(session.load_settings()), None if args.provider else session.gateway()
     name = args.provider or settings.get("provider") or providers.RESPONSES
+    if name == providers.CLAUDE_AGENT and not args.provider and settings.get("auth") == "claude_code":
+        # Claude Code's own sign-in: the models are the ones Claude Code itself says the account has. No key is used.
+        from freehand.runtime import claude_turn
+        try:
+            listed = claude_turn.models(settings)
+        except (claude_turn.ClaudeTurnError, providers.HTTPStatusError) as exc:
+            print(f"Could not list Claude Code's models: {getattr(exc, 'body', None) or exc}", file=sys.stderr)
+            return 1
+        for model in listed.get("models") or []:
+            print(model["id"])
+        return 0
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         try:
@@ -407,11 +418,15 @@ def cmd_models(args: argparse.Namespace) -> int:
             models = auth.list_models(token, base)
             session.refresh_models(token, base, timeout=5)
         else:
-            key = providers.api_key(env)
+            key = providers.request_key(env)
             if not key and base.rstrip("/") == prov.api_base.rstrip("/"):
                 print(session.credentials_problem({"provider": name}) or f"Set {env}.", file=sys.stderr)
                 return 1
-            if name == providers.ANTHROPIC:
+            if providers.format_of(name) == providers.ANTHROPIC:
+                if not key:  # the SDK would fall back to ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN for this address
+                    print(f"Set {env}." if env else 'Name the variable that holds the key for this address '
+                          '("api_key_env" in config.json).', file=sys.stderr)
+                    return 1
                 models = [{"slug": m["slug"], "name": m.get("display_name") or m["slug"]}
                           for m in session.refresh_models(key, base, name, timeout=5)]
             else:
@@ -428,7 +443,7 @@ def cmd_models(args: argparse.Namespace) -> int:
 def _tool_outputs(items: list[dict[str, Any]], prov_name: str) -> list[str]:
     if prov_name == providers.RESPONSES:
         return [str(i.get("output") or "") for i in items if i.get("type") == "function_call_output"]
-    if prov_name == providers.ANTHROPIC:
+    if providers.format_of(prov_name) == providers.ANTHROPIC:
         return [str(b.get("content") or "") for i in items
                 if i.get("role") == "user" and isinstance(i.get("content"), list)
                 for b in i["content"] if isinstance(b, dict) and b.get("type") == "tool_result"]
@@ -492,7 +507,11 @@ def cmd_check(args: argparse.Namespace) -> int:
             return 1
         base = str(cfg.get("api_base") or "")
         env = str(cfg.get("api_key_env") or "")
-        key = providers.api_key(env)
+        try:
+            key = providers.request_key(env)
+        except auth.NeedLogin as exc:
+            print(exc, file=sys.stderr)
+            return 1
         print(f"Freehand {__version__} check: {prov_name} at {base}")
         slugs = []
         try:
@@ -501,6 +520,9 @@ def cmd_check(args: argparse.Namespace) -> int:
                 result = copilot.invoke("models")
                 copilot.remember(result["status"])
                 listed = result["models"]
+            elif prov_name == providers.CLAUDE_AGENT and cfg.get("auth") == "claude_code":
+                from freehand.runtime import claude_turn
+                listed = [{"slug": m["id"]} for m in claude_turn.models(cfg).get("models") or []]
             else:
                 listed = sess.refresh_models(key or "", base, prov_name)
             slugs = [str(m.get("slug")) for m in listed if m.get("slug")]
@@ -527,8 +549,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         agent.log_to_stderr = False
         agent.stream_listener = lambda kind, data: events.update([kind])
         rc = agent.run()
-        meta = json.loads((sdir / ".state" / "meta.json").read_text(encoding="utf-8"))
-        items = json.loads((sdir / "transcript.json").read_text(encoding="utf-8"))["items"]
+        meta = json.loads(osutil.read_text((sdir / ".state" / "meta.json")))
+        items = json.loads(osutil.read_text((sdir / "transcript.json")))["items"]
 
     done = meta["status"] == "done"
     report(done, f"agent run: status {meta['status']} after {meta['model_calls']} model calls"
@@ -631,7 +653,7 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     return rc
 
 
-VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
+VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env", "--auth"}
 
 
 def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
@@ -707,10 +729,15 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
         if bound:                                    # the transcript is in the session's provider format
             print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.", file=sys.stderr)
-        for key, value in overrides.items():         # model and effort apply to it, without becoming defaults
-            if key not in bound:
-                app.agent.cfg[key] = value
-    return app.run()
+        # model and effort apply to it, without becoming defaults
+        session.apply_run_overrides(app.agent.cfg, {k: v for k, v in overrides.items() if k not in bound})
+    try:
+        return app.run()
+    except Exception as exc:                         # the class exists on Windows only, so it is known by its name
+        if type(exc).__name__ != "NoConsoleScreenBufferError":
+            raise
+        print(NO_CONSOLE, file=sys.stderr)
+        return 2
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
@@ -730,13 +757,24 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             else:
                 print(text)
             return 0
-        if not args.yes and input(f"Delete session {d.name} ({session.info(d).get('title') or 'untitled'})? [y/N] ").lower() != "y":
-            return 1
+        if not args.yes:
+            title = session.info(d).get("title") or "untitled"
+            try:
+                if input(f"Delete session {d.name} ({title})? [y/N] ").lower() != "y":
+                    return 1
+            except EOFError:
+                print("No answer; nothing was deleted (use -y).", file=sys.stderr)
+                return 1
         from freehand.runtime import calltrace
-        safepath.remove(session.sessions_dir(), d)
-        trace = calltrace.trace_dir(d)
-        with contextlib.suppress(OSError):
-            safepath.remove(trace.parent, trace)
+        try:
+            with session.locked(d):
+                safepath.remove(session.sessions_dir(), d)
+                trace = calltrace.trace_dir(d)
+                with contextlib.suppress(OSError):
+                    safepath.remove(trace.parent, trace)
+        except (OSError, RuntimeError) as exc:
+            print(exc, file=sys.stderr)
+            return 1
         print(f"Deleted {d.name}")
         return 0
     rows = session.all_sessions()
@@ -930,7 +968,8 @@ def cmd_acp(args: argparse.Namespace) -> int:
     from freehand import acp
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                   ("provider", args.provider), ("api_base", args.api_base),
-                                  ("api_key_env", args.api_key_env)) if v}
+                                  ("api_key_env", args.api_key_env),
+                                  ("auth", getattr(args, "acp_auth", None) or getattr(args, "session_auth", None))) if v}
     return acp.run(overrides)
 
 
@@ -983,7 +1022,9 @@ def _dir_bytes(path: Path) -> int:
             return path.stat().st_size
         except OSError:
             return 0
-    for root, _, files in os.walk(path):
+    for root, children, files in os.walk(path):
+        if osutil.WINDOWS:
+            children[:] = [d for d in children if not osutil.is_link(Path(root) / d)]
         for name in files:
             try:
                 total += (Path(root) / name).stat().st_size
@@ -1035,8 +1076,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         row(None, "git", "not found (/undo snapshots disabled)")
     # 2. Shell
-    shell_bin = shutil.which("bash") or shutil.which("sh")
-    row(bool(shell_bin), "shell", shell_bin or "neither bash nor sh found on PATH")
+    shell_bin = osutil.find_bash()
+    row(bool(shell_bin), "shell", shell_bin or (
+        osutil.NO_BASH if sys.platform == "win32" else "neither bash nor sh found on PATH"))
     # 3. Credentials & private file permissions
     cfg = session.new_config(Path.cwd(), interactive=True)
     prob = session.credentials_problem(cfg)
@@ -1045,7 +1087,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     home = auth.home()
     for fname in ("auth.json", "web.json"):
         fp = home / fname
-        if fp.exists():
+        if fp.exists() and sys.platform != "win32":   # Unix mode bits do not describe Windows access lists.
             mode = stat.S_IMODE(fp.stat().st_mode)
             safe = (mode & 0o077) == 0
             row(safe, fname, f"mode {oct(mode)}" + ("" if safe else f" (too open; run `chmod 600 {fp}`)"))
@@ -1054,7 +1096,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                if _os.environ.get(k)]
     row(True, "proxy", ", ".join(proxies) if proxies else "none")
     editor = _os.environ.get("VISUAL") or _os.environ.get("EDITOR") or "unset"
-    clip = ("osascript" if sys.platform == "darwin" else shutil.which("wl-paste") or shutil.which("xclip") or "none")
+    clip = ("osascript" if sys.platform == "darwin" else "powershell" if sys.platform == "win32"
+            else shutil.which("wl-paste") or shutil.which("xclip") or "none")
     row(True, "tools", f"editor={editor}, clipboard={clip}, node={'yes' if shutil.which('node') else 'no'}")
     # 5. Disk usage under ~/.freehand
     sizes = {name: _dir_bytes(home / name) for name in ("sessions", "trace", "snapshots", "trash", "web.log")}
@@ -1083,7 +1126,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
         except (safepath.OutsideRoot, OSError):
             actions.append(f"  skipped {label}: it is reached through a link or is not under {home}")
             return
-        size = 0 if path.is_symlink() else _dir_bytes(path)
+        size = 0 if osutil.is_link(path) else _dir_bytes(path)
         freed += size
         actions.append(f"  {'would remove' if dry else 'removed'} {label} ({_fmt_bytes(size)})")
         if not dry:
@@ -1138,12 +1181,12 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 remove(out_dir, f"sessions/{entry.name}/log/outputs")
     # 4. Stale snapshot repos (workdir gone) + git gc --auto on active ones
     snaps = home / "snapshots"
-    if snaps.is_dir() and not snaps.is_symlink():
+    if snaps.is_dir() and not osutil.is_link(snaps):
         for repo in sorted(snaps.iterdir()):
-            if repo.is_symlink() or not repo.is_dir():
+            if osutil.is_link(repo) or not repo.is_dir():
                 continue                             # a snapshot repository is a real folder Freehand made
             wf = repo / "workdir"
-            if wf.is_file() and not wf.is_symlink():
+            if wf.is_file() and not osutil.is_link(wf):
                 target = Path(wf.read_text(encoding="utf-8", errors="replace").strip())
                 # An unmounted drive looks like a deleted project, so the repo also has to be old.
                 if not target.exists() and repo.stat().st_mtime < cutoff:
@@ -1188,11 +1231,30 @@ def update_command(prefix: Path, package_file: Path) -> list[str] | None:
 
 
 def cmd_update(args: argparse.Namespace) -> int:
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        print("This CLI ships with Freehand Desktop. Check for updates in Desktop or rebuild your local Beta.")
+        return 0
     import freehand
     cmd = update_command(Path(sys.prefix), Path(freehand.__file__))
     if cmd is None:
         print(f"Freehand {__version__} runs from a source checkout at {Path(freehand.__file__).resolve().parents[2]}; "
               "update it with git pull.")
+        return 0
+    if sys.platform == "win32":
+        from importlib import metadata
+        # install.ps1 installs the checkout into site-packages, with a uv receipt just like an index install.
+        with contextlib.suppress(metadata.PackageNotFoundError, OSError, ValueError):
+            origin = json.loads(metadata.distribution(DIST).read_text("direct_url.json") or "{}")
+            if isinstance(origin, dict) and "dir_info" in origin:
+                print(r"Close running Freehand sessions, update your checkout and rerun .\install.ps1 in PowerShell.")
+                return 0
+        # Windows locks the running launcher. Let PowerShell replace it after this process exits.
+        if cmd[0] == sys.executable:
+            python = sys.executable.replace("'", "''")
+            command = f"& '{python}' -m pip install --upgrade {DIST}"
+        else:
+            command = " ".join(cmd)
+        print(f"Close running Freehand sessions, then run in PowerShell:\n  {command}")
         return 0
     if not shutil.which(cmd[0]) and not Path(cmd[0]).is_absolute():
         print(f"Freehand was installed with {cmd[0]}, which is not on PATH. Run: {' '.join(cmd)}", file=sys.stderr)
@@ -1201,18 +1263,39 @@ def cmd_update(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+# Git Bash's own window (mintty) hands a program pipes rather than a console, and the interface needs a console.
+NO_CONSOLE = ("This terminal is not a Windows console, so the interactive interface cannot draw in it. Start freehand "
+              "from Windows Terminal or PowerShell, or in Git Bash's window with `winpty freehand`.")
+
+
+def utf8_when_redirected() -> None:
+    """A console takes any character. A pipe or a file gets the system code page on Windows, in which a check mark or
+    a reply in another script cannot be written at all, so what is redirected is written as UTF-8; and with the line
+    endings every other system has, because what reads it is most often the model's command in Git Bash, where the
+    "\\r" of a Windows line ending stays at the end of a value."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            if not stream.isatty() and stream is sys.stdin:
+                # Windows PowerShell writes a BOM when saving UTF-8 files. Keep universal newlines for input.
+                stream.reconfigure(encoding="utf-8-sig", errors="replace", newline=None)
+            elif not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace", newline="\n")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def windows_problem(command: str | None) -> str | None:
+    """Why this command cannot run on Windows as it is, or None. A session's commands run in Git Bash, so starting one
+    without it would leave the model with a tool that only fails; the commands that start none still work."""
+    if command == "acp":
+        return ("`freehand acp` is not available on native Windows yet: it needs Unix sockets. "
+                "Run it inside WSL2, or use `freehand` and `freehand web` here.")
+    if command in (None, "check") and osutil.find_bash() is None:
+        return f"Freehand runs the model's commands in Git Bash, and {osutil.NO_BASH}."
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
-    raw = sys.argv[1:] if argv is None else list(argv)
-    if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
-        print(
-            "Freehand does not run natively on Windows yet (it requires POSIX bash).\n"
-            "Run Freehand inside WSL2 instead:\n"
-            "  1. PowerShell: wsl --install\n"
-            "  2. Inside WSL2: "
-            "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh",
-            file=sys.stderr,
-        )
-        return 2
     parser = argparse.ArgumentParser(prog="freehand", description="An agent harness that leaves the decisions to the model. "
                                      "Run without a command for an interactive session in the current directory.")
     parser.add_argument("--version", action="version", version=f"freehand {__version__}")
@@ -1235,6 +1318,9 @@ def main(argv: list[str] | None = None) -> int:
                              "(--api-base)")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
+    parser.add_argument("--auth", dest="session_auth", choices=("auto", "none", "chatgpt", "claude_code", "google"),
+                        help="how this session signs in (claude_code: Claude Code's own sign-in, with --provider claude-agent; "
+                             "it runs only with FREEHAND_CLAUDE_SIGN_IN=1, see docs/claude-agent.md)")
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
@@ -1311,7 +1397,10 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("arguments", nargs="?", default="{}")
     for x in (t, c):
         x.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the server (default 120)")
-    sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
+    acp_parser = sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients")
+    acp_parser.add_argument("--auth", dest="acp_auth", choices=("auto", "none", "chatgpt", "claude_code", "google"),
+                            help="how new sessions sign in (claude_code: Claude Code's own sign-in, with claude-agent)")
+    acp_parser.set_defaults(func=cmd_acp)
     p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")
     p.add_argument("--no-open", action="store_true", help="print the address instead of opening a browser")
@@ -1356,12 +1445,19 @@ def main(argv: list[str] | None = None) -> int:
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         print(exc, file=sys.stderr)
         return 2
+    if sys.platform == "win32":
+        utf8_when_redirected()
+        problem = windows_problem(args.command)
+        if problem:
+            print(problem, file=sys.stderr)
+            return 2
     if args.command:
         return int(args.func(args))
     cwd = Path.cwd()
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
-                                    ("api_key_env", args.api_key_env)) if v}
+                                    ("api_key_env", args.api_key_env),
+                                  ("auth", getattr(args, "acp_auth", None) or getattr(args, "session_auth", None))) if v}
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)

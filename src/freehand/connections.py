@@ -22,6 +22,8 @@ def config_of(settings: dict) -> dict:
 def label(config: dict) -> str:
     if config.get("provider") == providers.COPILOT:
         return "GitHub Copilot"
+    if config.get("provider") == providers.CLAUDE_AGENT:
+        return "Anthropic (Claude Code runtime)"
     if config.get("gateway"):
         return "Gateway"
     name, base, env = identity(config)[:3]
@@ -96,6 +98,12 @@ def credential(config: dict) -> dict:
         return {"source": "sign-in" if copilot.ready() else "", "variable": "COPILOT_GITHUB_TOKEN",
                 "ready": copilot.ready(), "saved": False}
     mode = config.get("auth") or "auto"
+    if prov.name == providers.CLAUDE_AGENT and mode == "claude_code":
+        # Claude Code's own sign-in, which it is asked about before each request: Freehand holds nothing of it, and
+        # says only whether the person has turned the route on.
+        from freehand.runtime import claude_turn
+        ready = os.environ.get(claude_turn.SIGN_IN_SWITCH) == "1"
+        return {"source": "sign-in" if ready else "", "variable": "", "ready": ready, "saved": False}
     if mode == "google":                                    # Vertex AI: the Google Cloud sign-in, never a saved key
         ready = auth.google_problem() is None
         return {"source": "sign-in" if ready else "", "variable": "", "ready": ready, "saved": False}
@@ -160,8 +168,12 @@ def validate(config: Any) -> dict:
     validate_advanced(config)
     config = {k: deepcopy(v) for k, v in config.items() if v is not None}
     config.setdefault("provider", providers.RESPONSES)
-    require(config.get("auth") != "none" or config["provider"] != providers.ANTHROPIC,
+    require(config.get("auth") != "none" or providers.format_of(config["provider"]) != providers.ANTHROPIC,
             "Anthropic Messages currently requires an API key; use an API-key connection.")
+    if config["provider"] == providers.CLAUDE_AGENT:
+        require(config.get("auth") in (None, "auto", "api_key") and not config.get("gateway")
+                and not config.get("request_extra"),
+                "The Claude Code runtime takes an Anthropic API key, and no gateway or extra request fields.")
     if config["provider"] == providers.COPILOT:
         require(config.get("auth") in (None, "auto") and not config.get("gateway")
                 and not config.get("request_extra") and not config.get("max_output_tokens")
@@ -218,11 +230,15 @@ def saved_models(cfg: dict) -> list[str] | None:
     config = profile.get("config") if isinstance(profile, dict) else None
     if not isinstance(config, dict):
         return None
+    return list(models) if serves(config, cfg) else None
+
+
+def serves(config: dict, cfg: dict) -> bool:
+    """Whether a connection is the one a session's config runs on: the same gateway, or without one the same
+    service. A gateway's route differs by model, so a session on one is not told by its provider or address."""
     if cfg.get("gateway") != config.get("gateway"):
-        return None
-    if not cfg.get("gateway") and identity(cfg) != identity(config):
-        return None
-    return list(models)
+        return False
+    return bool(cfg.get("gateway")) or identity(cfg) == identity(config)
 
 
 def mutate(request: dict) -> dict:
@@ -321,7 +337,11 @@ def picker_config(cid: str | None, cwd: Path) -> dict:
     picker shows without activating it. The active connection's gateway and overrides must not leak into it."""
     data = materialize(session.read_settings())
     require(isinstance(cid, str) and cid in data["connections"], "Connection not found.", 404)
-    config = data["connections"][cid]["config"]
+    return config_for(data["connections"][cid]["config"], cwd, cid)
+
+
+def config_for(config: dict, cwd: Path, cid: str | None = None) -> dict:
+    """The config a new session would get with *config* as its connection, whichever connection is active."""
     cfg = session.new_config(cwd, interactive=True, overrides={"provider": config.get("provider")
                                                               or providers.RESPONSES})
     # Do not let the active connection's gateway or model overrides leak into the selected connection.
@@ -338,6 +358,49 @@ def picker_config(cid: str | None, cwd: Path) -> dict:
         cfg.update(session.gateway_route(str(config.get("model") or session.DEFAULT_MODEL), gw))
     cfg["connection_id"] = cid
     return cfg
+
+
+def choices() -> list[dict]:
+    """What a session can be moved to: the saved connections, and the sign-ins that are ready and that no saved
+    connection reaches yet. Claude Code's own sign-in is ready only for a person who has turned that route on
+    (credential), so only they are offered it; it is never saved as a connection, here or anywhere."""
+    from freehand.runtime import claude_turn
+    data = materialize(session.read_settings())
+    found = [{"id": cid, "name": profile["name"], "config": profile["config"]}
+             for cid, profile in data["connections"].items()]
+
+    def reached(config: dict) -> bool:
+        name, base, _, mode, _ = identity(config)
+        return any(not item["config"].get("gateway") and identity(item["config"])[:2] == (name, base)
+                   and (name != providers.CLAUDE_AGENT or identity(item["config"])[3] == mode) for item in found)
+
+    for config in ({"provider": providers.RESPONSES}, {"provider": providers.COPILOT, "auth": "auto"},
+                   {"provider": providers.CLAUDE_AGENT, "auth": claude_turn.SIGN_IN_AUTH}):
+        if not reached(config) and credential(config)["ready"]:
+            found.append({"id": None, "name": label(config), "config": config})
+    for item in found:
+        item["ready"] = credential(item["config"])["ready"]
+    return found
+
+
+def session_settings(config: dict, cwd: Path, model: str, cid: str | None = None) -> dict:
+    """What a session takes from the connection it moves to: every setting a connection can hold, with the ones
+    this connection leaves unset as a new session would have them, so that nothing of the connection the session
+    leaves stays behind. The same steps a new session's config ends with (session.new_config)."""
+    from freehand.runtime.agent import DEFAULT_CONFIG
+    cfg = config_for(config, cwd, cid)
+    if cfg.get("gateway"):                                  # the API the picked model takes, not the connection's own
+        cfg.update(session.gateway_route(model, cfg["gateway"]))
+    # "accounts" comes with a gateway's route and goes with it
+    held = {key: cfg.get(key, DEFAULT_CONFIG.get(key)) for key in (*session.CONNECTION_SETTINGS, "accounts")}
+    held["model"] = model
+    held["model_defaults"] = {key: held.get(key) for key in ("reasoning_effort", "context_window", "max_output_tokens",
+                                                             "image_max_bytes", "request_extra", "service_tier")}
+    held.update(session.model_changes({**cfg, **held}, model))
+    held["reasoning_effort"] = session.fit_effort(held.get("reasoning_effort"),
+                                                  session.model_efforts({**cfg, **held}))
+    held["connection_id"] = cid
+    return held
 
 
 def models(request: dict, cwd: Path) -> dict:
