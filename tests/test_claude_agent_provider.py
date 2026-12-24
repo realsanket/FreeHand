@@ -89,7 +89,7 @@ def test_every_place_that_reads_a_transcript_by_provider_knows_the_format(home, 
     attached = [{"role": "user", "content": [{"type": "image", "source": {"type": "url", "url": "dot.png"}}]}]
     for one in (agent, direct):
         (Path(one.cfg["workdir"]) / "dot.png").write_bytes(bytes.fromhex(
-            "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415408d763f8cfc000000301"
+            "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc000000301"
             "0100c9fe92ef0000000049454e44ae426082"))
         one.items = json.loads(json.dumps(attached))
     kept = imagefiles.capture(agent)

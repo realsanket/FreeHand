@@ -30,7 +30,7 @@ dependencies = [
     "prompt_toolkit>=3.0.43",
     "rich>=13.7",
     "anthropic>=1.13,<2",
-    "pillow>=12.3",
+    "pillow>=13.0.0; python_version >= '3.11'",
 ]
 
 [project.urls]

@@ -29,7 +29,7 @@ replaced by defaults and never written over.
 | `model` | a model name | `gpt-6.1-sol`, or `claude-opus-5-5` with `anthropic` and `claude-agent` | written by `/model`; `--model` overrides it |
 | `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max` | `high` | written by `/effort`; `--effort` overrides it |
 | `service_tier` | a tier name or `null` | none | `openai-responses` only: explicit processing tier; unset omits it |
-| `api_base` | a URL | the provider's own | where requests go; the OpenAI ones include `/v1` |
+| `api_base` | a URL | the provider's own | final API URL (no redirects); OpenAI URLs include `/v1` |
 | `api_key_env` | a variable name | the provider's own, at its own address | which key signs requests (see below) |
 | `auth` | `auto`, `chatgpt`, `api_key`, `none` | `auto` | `auto` uses the ChatGPT sign-in when there is one, else the key |
 | `request_extra` | an object | none | `openai-chat` only: extra fields for every request |
@@ -38,6 +38,7 @@ replaced by defaults and never written over.
 | `cache_keepalive_s` | seconds | `240` | Anthropic cache refresh interval during commands; `0` or `null` disables it |
 | `cache_keepalive_max` | count or `null` | `null` | optional cap on refreshes per command |
 | `claude_agent` | boolean | `false` | the older spelling of `"provider": "claude-agent"`, on `anthropic`; still read, and never written back: see [claude-agent.md](claude-agent.md) |
+| `instruction_fallbacks` | list of file names | `["CLAUDE.md"]` | in a trusted folder, a directory with no `AGENTS.md` reads the first of these that exists instead; never both. `[]` turns it off |
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
 | `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |
@@ -72,10 +73,10 @@ settings. The default connection cannot be deleted until another default is sele
 its saved keys (which may be shared) and existing conversations. Unsaved edits are confirmed before switching
 connections or service presets, and failed saves retain the draft and typed key.
 
-On the new-session page, the composer's model picker lists the other saved connections' models in a group under
-each connection's name; picking one there makes that connection the default, like **Make default** here, and uses
-the model for the new conversation. A connection without a default model gets the picked model saved as its
-default in the same step.
+On the new-session page, browse saved connections at the top of the composer's model picker or search across
+connections. Picking a model from another connection makes that connection the default, like **Make default**
+here, and uses the model for the new conversation. A connection without a default model gets the picked model
+saved as its default in the same step.
 
 **Model list** under an open connection keeps the connection's own model list: tick the models to offer (what the
 last connection check found, plus names typed into **Add model ID**) and **Save list**. The list is stored beside
@@ -278,7 +279,7 @@ object to `~/.freehand/config.json` for new sessions:
 | `enabled` | `false` | opt into automatic summaries; `false` preserves model-managed context |
 | `threshold_tokens` | `null` | fixed absolute token threshold; `null` uses the model window minus reserve |
 | `reserve_tokens` | `16384` | headroom below the model's context window, not the summary's output length |
-| `keep_recent_tokens` | `20000` | recent tokens kept verbatim, rounded to safe message boundaries |
+| `keep_recent_tokens` | `20000` | recent tokens retained, rounded to safe message boundaries |
 | `model_overrides` | `{}` | token-budget overrides keyed by exact `provider/model` |
 
 When a context window is known, the effective threshold is the smaller of `threshold_tokens` and
@@ -289,8 +290,9 @@ switch, Freehand falls back to approximate character-based counting. This is not
 hard upper bound, especially for images and non-English text. Use enough headroom for your workload.
 
 The current model and provider generate a structured summary of older messages, updating any previous summary.
-Recent messages retain their native API representation, including reasoning signatures. Tool calls stay with
-their results. If a long task must be split, its early messages get a separate summary. The summarizer has no
+Recent messages keep their native API format and tool calls stay with their results. For Anthropic Messages,
+Freehand omits thinking and redacted thinking blocks tied to the replaced history from the active conversation.
+If a long task must be split, its early messages get a separate summary. The summarizer has no
 tools and cannot receive live steering; messages typed during it remain queued for the task. This works with
 Responses, Anthropic Messages and Chat Completions, including compatible gateways; it does not use a provider's
 native compact endpoint or automatically select a different model.
@@ -306,7 +308,9 @@ in the model-call journal. Thinking blocks are excluded from summary input; each
 to its first 2,000 characters. File paths and operations are retained through the summary, not inferred from
 arbitrary shell commands. Unsuccessful, refused, incomplete, non-shrinking or cancelled summaries do not replace
 the original context. With compaction enabled, a context-overflow error can trigger one compaction and retry;
-a sole oversized message or history with no safe removable prefix can still overflow.
+a sole oversized message or history with no safe removable prefix can still overflow. If the service rejects the
+compacted history as invalid, Freehand restores the pre-compaction conversation and stops the turn rather than
+paying to summarize it again.
 
 Before replacement, the entire original transcript is archived under
 `<session>/log/outputs/compaction-*.json`. Conversation history in the interface is retained. The model's active
@@ -378,6 +382,18 @@ See [Trust and permissions](usage.md#trust-and-permissions).
 | `context_bar` | `line`, `wide`, `block` | `wide` | the shape of the context bar in the footer |
 | `notify` | `bell`, `system`, `off` | `bell` | what happens when a turn longer than 30 seconds ends |
 | `session_titles` | `auto`, `off` | `auto` | `auto` names a session after its first exchange, with one small call to its model (low effort, not counted in its cost); `off` keeps the first line of your first message. A name you give is never replaced |
+| `status_line` | `{"command": "...", "timeout_s": 5, "refresh_s": 30}` | none | user-only shell command whose first stdout line is shown above the footer (ANSI colors kept, clipped to terminal width); runs in the background at session start, after each turn, on `/model` and `/effort`, and every `refresh_s` seconds while idle. `footer_command` is accepted as an alias |
+
+Set `refresh_s` to a positive number to refresh periodically while idle (minimum 1 second). Omit it or set it to
+zero to refresh only on events.
+
+The command receives a JSON object on stdin: `session`, `cwd`, `model`, `provider`, `effort`,
+`last_context_tokens`, `context_window`, `input_tokens`, `output_tokens`, `cost_usd`, `elapsed_s` and
+`status` (the session's turn status). It is close to the status-line input of Claude Code and Copilot CLI,
+so their status-line commands work with a small adapter. A non-zero exit, a timeout or empty output shows
+nothing and never fails a turn. Like `hooks`, it is read from your own `config.json` only, never from a
+repository, and the model never sees its output. The boolean `status_line` of a session's own `config.json`
+(the note the model sees after every turn) is a different setting and is left unchanged.
 
 ## A session's own `config.json`
 

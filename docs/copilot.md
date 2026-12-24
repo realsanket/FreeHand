@@ -98,10 +98,14 @@ The model catalog may advertise a larger window than the active Copilot tier. Fr
 prompt limit, respecting smaller configured windows. It remembers the last measurement for the same model on
 resume and updates it when the SDK reports a new one. It does not change subscription tiers or saved settings.
 
-When available, the context count comes from the history imported into the SDK, before the runtime can summarize
-it. The model's status line also estimates newly returned tool output. These measurements do not count as billed
-usage. Disabling infinite sessions does not guarantee a single inference request: the Copilot runtime can still
-summarize long histories internally, and the same history can be summarized again on a later turn.
+When available, the context count comes from the history imported into the SDK. The model's status line also
+estimates newly returned tool output. These measurements do not count as billed usage. Because each call uses a
+disposable SDK session, the adapter fails before sending with a context-overflow error (HTTP 413) when the imported
+count exceeds the SDK's prompt limit. Background compaction events within the limit do not stop the turn, whereas any
+non-`background` main-session compaction (`turn_blocking`, or an omitted or unrecognized `execution` value, including
+near the prompt limit or when attribution is unavailable) triggers a best-effort abort and surfaces HTTP 413; because
+that abort follows the runtime's start event, a summarization request may already be in flight before the session
+stops.
 
 ## Verification
 

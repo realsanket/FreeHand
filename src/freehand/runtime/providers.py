@@ -24,12 +24,10 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
-import http.client
 import json
 import math
 import os
 import re
-import socket
 import threading
 import time
 import urllib.error
@@ -41,11 +39,12 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.providers
-    from . import auth as _auth, imagefiles
+    from . import auth as _auth, imagefiles, osutil as _osutil
     from .calltrace import mark_cache_points
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
     import imagefiles  # noqa: E402
+    import osutil as _osutil  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
 
 COPILOT = "copilot"
@@ -101,11 +100,30 @@ def iter_sse(lines: Any) -> Iterator[tuple[str | None, str]]:
         yield event, "\n".join(data)
 
 
+class _ResponseItems:
+    """A replayed done event replaces the item at that index, within one response only."""
+
+    def __init__(self) -> None:
+        self.items: dict[tuple[int, bool], dict[str, Any]] = {}
+
+    def add(self, event: dict[str, Any]) -> None:
+        index = event.get("output_index")
+        # A missing index gives arrival order, not an identity that can replace an indexed item.
+        position = len(self.items) if index is None else int(index)
+        self.items[position, index is not None] = event["item"]
+
+    def finish(self, event: dict[str, Any]) -> dict[str, Any]:
+        final = dict(event.get("response") or {})
+        if self.items:
+            final["output"] = [self.items[key] for key in sorted(self.items, key=lambda k: k[0])]
+        return final
+
+
 def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | None = None) -> dict[str, Any]:
     """Assemble a streamed Responses API call into the response object a non-streamed call returns.
     Output items come from `response.output_item.done` (complete items, including encrypted reasoning); the final
     `response.completed` (or `response.incomplete`) supplies status and usage. Anything else is a failure."""
-    items: list[tuple[int, dict[str, Any]]] = []
+    items = _ResponseItems()
     for event, data in iter_sse(lines):
         if data.strip() == "[DONE]":
             break
@@ -117,12 +135,9 @@ def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | Non
         if listener:
             listener(kind, d)
         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
-            items.append((int(d.get("output_index", len(items))), d["item"]))
+            items.add(d)
         elif kind in ("response.completed", "response.incomplete"):
-            final = dict(d.get("response") or {})
-            if items:
-                final["output"] = [it for _, it in sorted(items, key=lambda p: p[0])]
-            return final
+            return items.finish(d)
         elif kind == "response.failed":
             err = (d.get("response") or {}).get("error") or {}
             raise StreamFailure(err.get("code"), json.dumps({"error": err}))
@@ -144,6 +159,9 @@ def check_json_reply(data: Any, complete: Callable[[dict[str, Any]], bool]) -> d
     if not complete(data):
         raise StreamInterrupted("the API returned an unfinished response: " + json.dumps(data)[:500])
     return data
+
+
+_REDIRECT_ERROR = "The API returned a redirect. Configure the final API address instead."
 
 
 class HTTPStatusError(Exception):
@@ -256,8 +274,11 @@ class Responses:
             elif t == "message" and it.get("role") == "user":     # steered in mid-turn: the person's words
                 kept.append(it)
             elif t == "message":
-                kept.append({"type": "message", "role": it.get("role", "assistant"), "id": it.get("id"),
-                             "content": it.get("content", [])})
+                msg = {"type": "message", "role": it.get("role", "assistant"), "id": it.get("id"),
+                       "content": it.get("content", [])}
+                if isinstance(it.get("phase"), str) and it["phase"]:
+                    msg["phase"] = it["phase"]
+                kept.append(msg)
                 text += _text(it.get("content"))
             elif t == "function_call":
                 kept.append({k: it[k] for k in ("type", "id", "call_id", "name", "arguments") if k in it})
@@ -292,6 +313,26 @@ class Responses:
         removed = len(items) - len(kept)
         items[:] = kept
         return removed
+
+    @staticmethod
+    def prune_transformations(items: list[dict[str, Any]], entries: list[Any],
+                              keep_ids: set[str] | None = None) -> int:
+        """Drop reasoning items the API already removed from the request (prefix or organization mismatch)."""
+        removed_ids = {
+            e["id"] for e in entries
+            if isinstance(e, dict) and e.get("type") == "reasoning" and e.get("action") == "removed"
+            and isinstance(e.get("id"), str) and e["id"]
+        }
+        if keep_ids:
+            removed_ids -= keep_ids
+        if not removed_ids:
+            return 0
+        kept = [it for it in items
+                if not (isinstance(it, dict) and it.get("type") == "reasoning" and it.get("id") in removed_ids)]
+        dropped = len(items) - len(kept)
+        if dropped:
+            items[:] = kept
+        return dropped
 
     # Output items go back without their IDs: with store=false nothing refers to them, and an
     # upstream that pools connections rejects an ID minted on another connection
@@ -386,7 +427,8 @@ class Responses:
         with _SocketTracker(agent) as tracker:
             agent._last_transport = "websocket"
             ws = ws_mod.WebSocket("ws" + url[len("http"):] if url.startswith("http") else url, headers,
-                                  timeout=response_timeout(agent), on_socket=tracker.track)
+                                  timeout=response_timeout(agent), on_socket=tracker.track,
+                                  check_cancel=getattr(agent, "_check_cancel", None))
             agent._response_started = True
             request = {k: v for k, v in body.items() if k not in ("stream", "background")}
             request["type"] = "response.create"
@@ -412,7 +454,7 @@ class Responses:
 
             output: list[dict[str, Any]] = []
             consumed: list[str] = []
-            items: list[tuple[int, dict[str, Any]]] = []
+            items = _ResponseItems()
             last: dict[str, Any] | None = None
             streaming = True                                  # a response of the chain is under way
             agent._resp = ws
@@ -453,14 +495,12 @@ class Responses:
                                 early, state["early"] = state["early"], []
                                 for text in early:
                                     send_steer(text)
-                            items, streaming = [], True
+                            items, streaming = _ResponseItems(), True
                         agent._on_stream(kind, d)
                         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
-                            items.append((int(d.get("output_index", len(items))), d["item"]))
+                            items.add(d)
                         elif kind in ("response.completed", "response.incomplete"):
-                            final = dict(d.get("response") or {})
-                            if items:
-                                final["output"] = [it for _, it in sorted(items, key=lambda p: p[0])]
+                            final = items.finish(d)
                             output.extend(final.get("output") or [])
                             if last is not None:
                                 agent.account(last)               # an earlier response of the chain
@@ -501,15 +541,7 @@ def _wsclient() -> Any:
 
 def _abort_socket(sock: Any) -> None:
     """Wake a thread blocked in connect/handshake/recv without waiting for a socket timeout."""
-    if sock is None:
-        return
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        try:
-            sock.close()
-        except OSError:
-            pass
+    _osutil.abort_socket(sock)
 
 
 class _SocketTracker:
@@ -622,33 +654,7 @@ class _StallWatch:
 
 
 def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
-    def wrap_create(orig: Any) -> Any:
-        def create(*args: Any, **kwargs: Any) -> Any:
-            return tracker.track(orig(*args, **kwargs))
-        return create
-
-    class _HTTPConn(http.client.HTTPConnection):
-        def connect(self) -> None:
-            self._create_connection = wrap_create(self._create_connection)
-            super().connect()
-
-    class _HTTPSConn(http.client.HTTPSConnection):
-        def connect(self) -> None:
-            self._create_connection = wrap_create(self._create_connection)
-            super().connect()
-            tracker.track(self.sock)
-
-    class _HTTPHandler(urllib.request.HTTPHandler):
-        def http_open(self, req: urllib.request.Request) -> Any:
-            return self.do_open(_HTTPConn, req)
-
-    class _HTTPSHandler(urllib.request.HTTPSHandler):
-        def https_open(self, req: urllib.request.Request) -> Any:
-            # Only the context: Python 3.12 dropped HTTPSHandler._check_hostname and HTTPSConnection's
-            # check_hostname argument (the context carries it), and passing either fails every HTTPS call there.
-            return self.do_open(_HTTPSConn, req, context=self._context)
-
-    return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler())
+    return _auth.api_opener(track=tracker.track, check_cancel=getattr(tracker.agent, "_check_cancel", None))
 
 
 class _TrackedNetStream:
@@ -715,6 +721,9 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                 finally:
                     agent._resp = None
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            exc.close()
+            raise HTTPStatusError(exc.code, _REDIRECT_ERROR) from None
         raise HTTPStatusError(exc.code, exc.read().decode("utf-8", "replace"), _retry_after(exc.headers)) from None
 
 
@@ -1225,13 +1234,15 @@ def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout:
     the model in the path and the API version in the body."""
     import anthropic
     kwargs: dict[str, Any] = {"base_url": base_url, "max_retries": max_retries, "timeout": timeout}
-    if urllib.parse.urlsplit(base_url).hostname in ("127.0.0.1", "localhost", "::1"):
-        kwargs["http_client"] = anthropic.DefaultHttpxClient(
-            mounts={"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None})
     vertex = VERTEX.fullmatch(base_url) if google else None
     if google and not vertex:
         raise ValueError(f"{base_url} is not a Vertex AI address like "
                          "https://aiplatform.googleapis.com/v1/projects/<project>/locations/global")
+    # The SDK normally follows redirects. Match the endpoint policy of the standard-library transport.
+    mounts = {}
+    if urllib.parse.urlsplit(base_url).hostname in ("127.0.0.1", "localhost", "::1"):
+        mounts = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None}
+    kwargs["http_client"] = anthropic.DefaultHttpxClient(follow_redirects=False, mounts=mounts)
     if vertex:
         return anthropic.AnthropicVertex(access_token=api_key, project_id=vertex["project"],
                                          region=vertex["location"], **{**kwargs, "base_url": vertex["root"]})
@@ -1565,6 +1576,8 @@ class Anthropic:
                     finally:
                         agent._resp = None
         except anthropic.APIStatusError as exc:
+            if 300 <= exc.status_code < 400:
+                raise HTTPStatusError(exc.status_code, _REDIRECT_ERROR) from None
             body = json.dumps(exc.body) if isinstance(exc.body, (dict, list)) else str(exc.body or exc.message)
             raise HTTPStatusError(exc.status_code, body, _retry_after(getattr(exc.response, "headers", None))) from None
         except anthropic.APITimeoutError:
@@ -1999,10 +2012,20 @@ def api_key(env_name: str | None) -> str | None:
     <provider>` (auth.json)."""
     if not env_name:
         return None
-    if os.environ.get(env_name):
-        return os.environ[env_name]
-    try:
-        return _auth.Store().api_keys().get(env_name)
-    except Exception:  # noqa: BLE001  (a task container without a home directory: there is nothing saved to find)
-        return None
+    value = os.environ.get(env_name)
+    if not value:
+        try:
+            value = _auth.Store().api_keys().get(env_name)
+        except Exception:  # noqa: BLE001  (a task container without a home directory has no saved keys)
+            return None
+    return value.strip() if value else None
+
+
+def request_key(env_name: str | None) -> str | None:
+    """Validate only the selected key, not unrelated settings checked while choosing a sign-in."""
+    key = api_key(env_name)
+    # HTTP header errors can include the entire value. Reject it before handing it to the transport.
+    if key is not None and (not key or not key.isascii() or not key.isprintable()):
+        raise _auth.NeedLogin(f"Invalid API key for {env_name}; check the value for unexpected characters.")
+    return key
 

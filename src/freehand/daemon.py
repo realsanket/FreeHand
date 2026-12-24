@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from freehand.runtime import auth, pylaunch
+from freehand.runtime import auth, osutil, pylaunch
 
 # a server with nothing running and no page open this long ends (FREEHAND_WEB_IDLE_S: for tests)
 IDLE_S = float(os.environ.get("FREEHAND_WEB_IDLE_S") or 600)
@@ -50,7 +50,7 @@ def build_id() -> str:
 
 def read_state() -> dict[str, Any] | None:
     try:
-        state = json.loads(state_path().read_text(encoding="utf-8"))
+        state = json.loads(osutil.read_text(state_path()))
         return state if isinstance(state, dict) and state.get("url") and state.get("token") else None
     except (FileNotFoundError, ValueError):
         return None
@@ -102,15 +102,15 @@ def ensure(cwd: Path) -> dict[str, Any]:
     log_path = auth.home() / "web.log"
     try:
         if log_path.exists() and log_path.stat().st_size > 5_000_000:
-            os.replace(log_path, auth.home() / "web.log.1")
+            osutil.replace(log_path, auth.home() / "web.log.1")
     except OSError:
         pass
     log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(log_fd, "ab") as log:
         command = ([sys.executable, "web", "--daemon"] if getattr(sys, "frozen", False)
                    else pylaunch.module_command("freehand", "web", "--daemon"))
-        subprocess.Popen(command, cwd=str(cwd), stdin=subprocess.DEVNULL, env=pylaunch.child_env(),
-                         stdout=log, stderr=log, start_new_session=True)   # its own session: it outlives the app
+        osutil.popen_detached(command, cwd=str(cwd), stdin=subprocess.DEVNULL, env=pylaunch.child_env(),
+                              stdout=log, stderr=log)
     end = time.time() + START_TIMEOUT_S
     while time.time() < end:
         state = read_state()
@@ -125,6 +125,29 @@ def ensure(cwd: Path) -> dict[str, Any]:
     except OSError:
         pass
     raise RuntimeError(f"the background server did not start; see {log_path}{detail}")
+
+
+def _remove_own_state(path: Path, tmp: Path) -> None:
+    for attempt in range(40):
+        current = read_state()
+        if not current or current.get("pid") != os.getpid():
+            return
+        if not osutil.WINDOWS:
+            path.unlink(missing_ok=True)
+            return
+        # An open handle can leave a deleted name inaccessible on Windows. Retire the published name
+        # before unlinking. If a reader blocked the rename, recheck ownership before trying again.
+        try:
+            path.replace(tmp)
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if attempt == 39:
+                raise
+            time.sleep(0.025)
+        else:
+            tmp.unlink(missing_ok=True)
+            return
 
 
 def serve(cwd: Path) -> int:
@@ -143,7 +166,7 @@ def serve(cwd: Path) -> int:
         f.write(json.dumps(state))
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    osutil.replace(tmp, path)
     os.chmod(path, 0o600)
 
     def watch() -> None:
@@ -165,7 +188,5 @@ def serve(cwd: Path) -> int:
             if c.worker:
                 c.worker.join(15)
         httpd.server_close()
-        current = read_state()
-        if current and current.get("pid") == os.getpid():
-            path.unlink(missing_ok=True)
+        _remove_own_state(path, tmp)
     return 0
