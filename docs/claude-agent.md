@@ -15,7 +15,7 @@ Put that in `~/.freehand/config.json` (see [config.md](config.md)), or start one
 - an Anthropic API key, from `ANTHROPIC_API_KEY` or `freehand login anthropic`. **No Claude sign-in is read or
   offered**: see [Authentication](#authentication);
 - the `claude` executable on `PATH`, or named by `FREEHAND_CLAUDE_CLI`, in a version the checks were run with:
-  Claude Code 2.1.353 or 2.1.354. Another version is not started until you approve that exact version
+  Claude Code 2.1.353, 2.1.354 or 2.1.358. Another version is not started until you approve that exact version
   ([Claude Code versions](#claude-code-versions));
 - the Claude Agent SDK that has `single_inference()` in Freehand's own Python environment (3.10+). That function
   is not in a released SDK. A checkout of Freehand names the commit that has it and installs exactly that one:
@@ -39,14 +39,14 @@ Three things decide what runs, and each is held to one version:
 | --- | --- | --- |
 | Freehand's Python packages, the SDK's own dependencies among them | `uv.lock` | one version of each, with its hashes |
 | the Claude Agent SDK | `[tool.uv.sources]` in `pyproject.toml`, and `uv.lock` | one commit, named in full |
-| Claude Code | `TESTED_CLAUDE_CODE_VERSIONS` in that SDK commit, asked of the executable before every call | 2.1.353 or 2.1.354 |
+| Claude Code | `TESTED_CLAUDE_CODE_VERSIONS` in that SDK commit, asked of the executable before every call | 2.1.353, 2.1.354 or 2.1.358 |
 
 From a checkout of Freehand:
 
 ```bash
 uv sync --locked --group claude-agent                         # add --extra dev to run the tests
-curl -fsSL https://claude.ai/install.sh | bash -s 2.1.354     # Anthropic's installer, for one version
-claude --version                                              # 2.1.354 (Claude Code)
+curl -fsSL https://claude.ai/install.sh | bash -s 2.1.358     # Anthropic's installer, for one version
+claude --version                                              # 2.1.358 (Claude Code)
 uv run --locked --group claude-agent freehand --provider claude-agent
 ```
 
@@ -655,14 +655,14 @@ Where it differs from the Copilot integration:
 | Credentials | the runtime's, in a directory of Freehand's | key route: Freehand's key. Sign-in route: Claude Code's own store, which Freehand never reads |
 | Stop | the SDK session is aborted and deleted | Claude Code is asked to stop, confirmed gone, killed as a fallback; orphaned session files, and a Claude Code left running, are found by Freehand's own records |
 | Limits and extra cost | the subscription's allowances apply; not shown | the plan's limits, each applied to the models it counts, and whether extra usage is on, as Claude Code reports them; an extra-usage request is refused before it is sent, as far as the report allows |
-| Runtime version | the SDK pins its runtime | the person's own `claude`; two versions recorded as tested, any other refused until the person approves that exact version |
+| Runtime version | the SDK pins its runtime | the person's own `claude`; three versions recorded as tested, any other refused until the person approves that exact version |
 | Packaging | an optional extra (`freehand-ai[copilot]`) | a dependency group of a checkout, pinned to one commit of the SDK branch; not in the released package |
 
 ## Claude Code versions
 
 What this provider relies on is partly observed behaviour, so it is tied to the versions it was observed with.
-`TESTED_CLAUDE_CODE_VERSIONS` in the SDK names them: `("2.1.353", "2.1.354")`. The measurements in this document were made with 2.1.353;
-both contract suites ([Tests](#tests)) passed again with 2.1.354 on 2026-12-22.
+`TESTED_CLAUDE_CODE_VERSIONS` in the SDK names them: `("2.1.353", "2.1.354", "2.1.358")`. The measurements in this document were made with 2.1.353;
+both contract suites ([Tests](#tests)) passed again with 2.1.354 on 2026-12-22 and with 2.1.358 on 2026-12-24.
 
 A version that is not among them is not started. Before each call, and before Claude Code is asked how it is
 signed in, the adapter asks the executable which version it is (`claude --version`: no session, no request,
@@ -670,7 +670,7 @@ about 13 ms). The question has to come first, because a resumed session sends it
 that names the version has returned (measured): a check of the handshake alone would be too late. When the
 version is another one, or the executable does not say, nothing is started and the person reads:
 
-> Claude Code 2.1.999 is not a version Freehand's one-request checks have been run against (2.1.353, 2.1.354), so it was
+> Claude Code 2.1.999 is not a version Freehand's one-request checks have been run against (2.1.353, 2.1.354, 2.1.358), so it was
 > not started and nothing was sent. To use it all the same, set FREEHAND_CLAUDE_UNTESTED_VERSION=2.1.999: that
 > approves this one version, and the next one is asked about again.
 

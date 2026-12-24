@@ -352,8 +352,8 @@ wheels = [
 
 [[package]]
 name = "claude-agent-sdk"
-version = "0.2.200"
-source = { git = "https://github.com/realsanket/claude-agent-sdk-python?rev=9910a650a3faf1722e7f88ecc668025153416f8a#9910a650a3faf1722e7f88ecc668025153416f8a" }
+version = "0.2.205"
+source = { git = "https://github.com/realsanket/claude-agent-sdk-python?rev=7085a37ccc7c31969673c3624af6f781c9d308e9#7085a37ccc7c31969673c3624af6f781c9d308e9" }
 dependencies = [
     { name = "anyio" },
     { name = "jsonschema" },
@@ -516,7 +516,7 @@ requires-dist = [
 provides-extras = ["dev", "copilot", "vertex"]
 
 [package.metadata.requires-dev]
-claude-agent = [{ name = "claude-agent-sdk", git = "https://github.com/realsanket/claude-agent-sdk-python?rev=9910a650a3faf1722e7f88ecc668025153416f8a" }]
+claude-agent = [{ name = "claude-agent-sdk", git = "https://github.com/realsanket/claude-agent-sdk-python?rev=7085a37ccc7c31969673c3624af6f781c9d308e9" }]
 
 [[package]]
 name = "google-auth"
