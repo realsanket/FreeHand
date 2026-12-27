@@ -215,7 +215,7 @@ def serialize(items: list[dict[str, Any]], provider: Any) -> str:
         except ImportError:
             from providers import chat_to_responses
         items = chat_to_responses(items)
-    elif provider.name == "anthropic":
+    elif provider.name in ("anthropic", "claude-agent"):
         try:
             from .providers import to_responses
         except ImportError:

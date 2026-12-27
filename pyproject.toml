@@ -30,7 +30,7 @@ dependencies = [
     "prompt_toolkit>=3.0.43",
     "rich>=13.7",
     "anthropic>=1.13,<2",
-    "pillow>=12.3",
+    "pillow>=13.0.0; python_version >= '3.11'",
 ]
 
 [project.urls]
@@ -44,6 +44,16 @@ freehand = "freehand.cli:main"
 dev = ["pytest>=8", "pyflakes>=3"]
 copilot = ["microsoft-copilot-sdk==2.0.6; python_version >= '3.11'"]
 vertex = ["google-auth[requests]>=2,<3"]
+
+# What the claude-agent provider needs is a branch of the Claude Agent SDK that is not released, so it is a group of
+# a checkout and not an extra: a published extra cannot name a commit, and would install the released SDK, which
+# has no single_inference(). `uv sync --locked --group claude-agent` installs this commit and nothing newer.
+[dependency-groups]
+claude-agent = ["claude-agent-sdk"]
+
+[tool.uv.sources.claude-agent-sdk]
+git = "https://github.com/realsanket/claude-agent-sdk-python"
+rev = "7085a37ccc7c31969673c3624af6f781c9d308e9"
 
 [tool.setuptools.dynamic]
 version = { attr = "freehand.__version__" }

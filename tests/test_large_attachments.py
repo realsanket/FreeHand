@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import base64
 import random
+import struct
+import sys
+import zlib
 from io import BytesIO
 
 import pytest
-from PIL import Image
 
 from fakes import FakeResponses, say
 from freehand import attachments, inputs, session
@@ -18,9 +20,16 @@ page = web.page
 
 @pytest.fixture()
 def screenshot(tmp_path):
+    # Browser resizing is exercised on Python 3.10 too, where Pillow is not installed.
+    def chunk(name, data):
+        return struct.pack('!I', len(data)) + name + data + struct.pack('!I', zlib.crc32(name + data))
+
     path = tmp_path / 'shot.png'
-    data = random.Random(42).randbytes(1800 * 900 * 3)
-    Image.frombytes('RGB', (1800, 900), data).save(path, compress_level=0)
+    rng = random.Random(42)
+    rows = b''.join(b'\0' + rng.randbytes(1800 * 3) for _ in range(900))
+    header = struct.pack('!2I5B', 1800, 900, 8, 2, 0, 0, 0)
+    path.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(rows, 0))
+                     + chunk(b'IEND', b''))
     assert 4_000_000 < path.stat().st_size < 20_000_000
     return path
 
@@ -30,9 +39,12 @@ def sent_image(model):
     assert part['type'] == 'input_image' and part['image_url'].startswith('data:image/png;base64,')
     data = base64.b64decode(part['image_url'].split(',')[1])
     assert 0 < len(data) <= 4_000_000
-    with Image.open(BytesIO(data)) as image:
-        image.load()
-        w, h = image.size
+    assert data.startswith(b'\x89PNG\r\n\x1a\n')
+    w, h = struct.unpack_from('!II', data, 16)
+    if sys.version_info >= (3, 11):
+        from PIL import Image
+        with Image.open(BytesIO(data)) as image:
+            image.load()
     assert 0 < w < 1800 and abs(w - 2 * h) <= 1
     return data
 
@@ -45,6 +57,21 @@ def test_terminal_large_image(tmp_path, screenshot, monkeypatch, kind):
         session.save_setting('api_base', model.url)
         driver = Driver(session.create(tmp_path, interactive=True), tmp_path)
         try:
+            if sys.version_info < (3, 11):
+                problems = []
+                monkeypatch.setattr(driver.app, 'flash', problems.append)
+                if kind == 'named':
+                    _, images, _, problems = driver.app.compose(screenshot.name)
+                    assert not images
+                elif kind == 'clipboard':
+                    monkeypatch.setattr(inputs, 'clipboard_image', lambda: original)
+                    assert driver.app.paste_image() is None
+                else:
+                    assert driver.app.on_paste(str(screenshot)) == str(screenshot)
+                assert not driver.app.images and not model.requests
+                assert 'smaller image' in problems[0] and 'Python 3.11' in problems[0]
+                assert screenshot.read_bytes() == original
+                return
             if kind == 'clipboard':
                 monkeypatch.setattr(inputs, 'clipboard_image', lambda: original)
                 token = driver.app.paste_image()
@@ -93,6 +120,12 @@ def test_browser_large_image(tmp_path, isolated_home, page, screenshot, switch):
 
 
 def test_fitting_bytes_are_untouched_and_smaller_gateway_budgets_keep_jpeg():
+    assert attachments.prepare(web.PNG, len(web.PNG)) is web.PNG
+    if sys.version_info < (3, 11):
+        with pytest.raises(ValueError, match='smaller image'):
+            attachments.prepare(web.PNG + bytes(2048), 1024)
+        return
+    from PIL import Image
     out = BytesIO()
     image = Image.frombytes('RGB', (640, 320), random.Random(23).randbytes(640 * 320 * 3))
     image.save(out, 'JPEG', quality=98)
@@ -114,7 +147,8 @@ def test_large_corrupt_and_oversize_terminal_images_are_not_attached(tmp_path):
     with path.open('r+b') as stream:
         stream.truncate(20_000_000)
     found, notes = inputs.find_images(path.name, tmp_path)
-    assert not found and 'could not read' in notes[0]
+    expected = 'could not read' if sys.version_info >= (3, 11) else 'smaller image'
+    assert not found and expected in notes[0]
 
 
 def test_large_image_errors_and_cancellation(tmp_path, isolated_home, page):
@@ -148,7 +182,7 @@ def test_multiple_named_images_respect_the_space_left_by_pastes(tmp_path):
 
 def test_small_attachment_does_not_overtake_large_one(tmp_path, isolated_home, page, screenshot):
     tiny = tmp_path / 'tiny.png'
-    Image.new('RGB', (4, 4), 'red').save(tiny)
+    tiny.write_bytes(web.PNG)
     model = FakeResponses([])
     httpd, _ = web.serve(tmp_path, model.url, page)
     try:

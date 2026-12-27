@@ -6,6 +6,60 @@ All notable changes to Freehand are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Complete multiple skills with `/` while composing a terminal message, without sending it early (#772).
+- Show the output of a personal status command above the terminal footer, with optional idle refresh (#739).
+
+### Fixed
+- Web and desktop timeline jumps now reach the selected message even when images load during the scroll.
+
+## [0.1.6] - 2026-12-19
+
+### Added
+- Select AI/ML API from the connection picker or sign in with `freehand login aimlapi` (#253). The model picker
+  and composer now show the saved connection behind each model (#618).
+- Attach up to eight images of up to 20 MB each. Freehand resizes large images locally without changing the
+  original. Terminal resizing uses Pillow 13 on Python 3.11+; on Python 3.10, use a smaller image or attach it
+  in the browser (#620, #799). The desktop preview can copy or save an image (#619).
+
+### Changed
+- Web and desktop keep the sidebar compact. Browse and search all conversations, sessions in a project or
+  projects in place, then go back without losing your spot or interrupting the open chat.
+- During long commands, Freehand can refresh an Anthropic prompt cache every 240 seconds by default. These are
+  paid requests. Set `cache_keepalive_s` to `0` to disable them (#715).
+- Web and desktop open long conversations faster, group attachments above each message and show activity even
+  when Conversations is collapsed. Shift+Enter keeps the caret in view in long drafts (#780, #680, #702, #703).
+- Copilot sessions report the active prompt window and imported context size (#679).
+- Harbor uses model-specific prices rather than a fixed rate and reports unknown cost instead of zero (#794).
+  Headless and Harbor runs omit the Bash `description` argument; interactive runs keep it (#795). See the
+  [benchmark guide](docs/benchmarks.md) for running with and without Harbor (#796).
+
+### Security
+- **Breaking:** A custom `api_base` no longer inherits `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Name the intended
+  key explicitly with `--api-key-env` or `api_key_env` (#498). Freehand trims surrounding whitespace and reports
+  invalid selected keys by setting name, not value (#677).
+- Configure the final API URL for custom gateways. Model and authentication requests no longer follow HTTP redirects
+  automatically (#803).
+- HTTP MCP connections no longer follow redirects (#588). Git panel reads avoid repository-configured hooks and
+  filters, pushes target the confirmed branch, and branch and remote names starting with `-` are refused. Local
+  helpers avoid importing project code; cleanup and undo stay inside their managed folders (#563, #743).
+- Desktop builds and updates use a patched semver 7 release (#716).
+
+### Fixed
+- Missing session counters no longer cause headless restarts to replace a conversation or reuse old command
+  output names (#676). Stopping a turn saves it under the session lock, and `freehand sessions rm` refuses to
+  delete a busy session and its trace (#497, #797).
+- A session with `max_cost_usd` stops before the next request if past spending is unknown, including between
+  parts of a summary. A zero budget stops before the first request (#675).
+- After compaction, Anthropic continuations omit thinking tied to the replaced history. If the service rejects
+  the compacted history as invalid, Freehand restores the original conversation and stops instead of repeatedly
+  paying for the same summary (#774).
+- Local image references are saved with the session for replay. Missing or incomplete images no longer block
+  subsequent requests (#678, #793). Chat Completions requests stay valid after transcript edits (#239).
+- A stream carrying only keep-alives is cut and retried after four idle timeouts (#483). Headless hooks and
+  command expansion use the configured session working directory (#199).
+- Undo no longer rewrites unrelated files when a filename contains wildcard characters (#559).
+
 ## [0.1.5] - 2026-12-09
 
 ### Changed

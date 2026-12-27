@@ -117,14 +117,30 @@
     "Stopped": "已停止",
     "Loading file…": "正在加载文件…",
     "Could not load this image.": "无法加载此图片。",
-    "Show fewer": "收起",
+    "View all conversations": "查看全部会话", "View all sessions": "查看全部会话",
+    "View all projects": "查看全部项目", "All projects": "全部项目",
+    "Back to previous list": "返回上一级", "Search conversations": "搜索会话",
+    "Today": "今天", "Yesterday": "昨天", "Previous 7 days": "此前 7 天",
+    "Earlier": "更早", "Recently active": "最近活跃", "No matches": "没有匹配项",
     "No projects yet": "还没有项目",
     "Give the model a freehand!": "放手让模型去做！",
     "Connect a model": "连接模型",
     "One loop, one bash tool, and a transcript the model edits itself.": "一个循环，一个 bash 工具，一份模型自己编辑的记录。",
     "Work in": "工作于",
     "Keys and commands": "快捷键与命令",
-    "Revert this file…": "还原此文件…",
+    "Revert this file…": "还原此文件…", "Revert entire file": "还原整个文件", "Put them back": "找回改动",
+    "The model will be notified with your next message.": "你发送下一条消息时，模型会得知这次操作。",
+    "The checkpoint changed. Review the latest changes and try again.": "检查点已更新，请查看最新改动后重试。",
+    "The files could not be restored: The selected files changed. Review the latest changes and try again.":
+      "无法还原：所选文件已更改，请查看最新改动后重试。",
+    "This file recovery is no longer available.": "这次文件恢复已失效。",
+    "Delete file": "删除文件", "Restore file": "恢复文件", "Undo restore": "撤销恢复",
+    "This file was added after your last message. Deleting it removes all manual edits too.":
+      "此文件是在你发送上一条消息后新增的。删除文件也会丢弃你手动做的所有修改。",
+    "This restores the file as it was before your last message.": "文件将恢复到你发送上一条消息之前的状态。",
+    ["This replaces the entire file with the version from before your last message. "
+      + "Any later manual edits will be lost."]:
+      "整个文件将还原到你发送上一条消息之前的状态，之后的手动修改也会丢失。",
     "The diff is long; only its beginning is shown.": "差异较长，仅显示开头部分。",
     "Copy the file's path": "复制文件路径",
     "Use": "使用",
@@ -150,6 +166,15 @@
     "Export as a web page": "导出为网页",
     "Export as Markdown": "导出为 Markdown",
     "Add a project…": "添加项目…",
+    "Additional folders…": "额外文件夹…", "Additional folders": "额外文件夹",
+    "Add a folder…": "添加文件夹…", "Add a folder": "添加文件夹", "Remove folder": "移除文件夹",
+    "Open a project to manage additional folders.": "打开项目以管理额外文件夹。",
+    "No additional folders.": "没有额外文件夹。",
+    "Choose a folder to remove it from @ completion.": "选择要从 @ 补全中移除的文件夹。",
+    "Include files from this folder in @ completion.": "在 @ 补全中包含此文件夹中的文件。",
+    "add a folder to @ file completion": "将文件夹添加到 @ 文件补全",
+    "remove an additional folder from @ file completion": "从 @ 文件补全中移除额外文件夹",
+    "Additional folder added": "已添加额外文件夹", "Additional folder removed": "已移除额外文件夹",
     "What the files changed": "文件改动",
     "Undo those changes": "撤销这些改动",
     "Go back to an earlier message": "回到更早的消息",
@@ -227,7 +252,6 @@
     "Rename…": "重命名…",
     "Archive…": "归档…",
     "Delete…": "删除…",
-    "Show more": "显示更多",
     "Sessions, projects and actions": "会话、项目与操作",
     "Search sessions, projects and actions…": "搜索会话、项目和操作…",
     "Sessions": "会话",
@@ -253,7 +277,7 @@
     [/^Worked for (.+)$/, "已工作 $1"], [/^(\d+) commands?$/, "$1 条命令"], [/^(\d+) failed$/, "$1 条失败"],
     [/^(\d+) stopped$/, "$1 条已停止"], [/^Ran (\d+) commands?$/, "运行了 $1 条命令"], [/^· (\d+) failed$/, "· $1 条失败"],
     [/^(\d+) files? changed$/, "$1 个文件有改动"], [/^(\d+) files?$/, "$1 个文件"],
-    [/^Show (\d+) more$/, "再显示 $1 个"], [/^(\d+)m$/, "$1 分钟"], [/^(\d+)h$/, "$1 小时"],
+    [/^(\d+) sessions?$/, "$1 个会话"], [/^(\d+)m$/, "$1 分钟"], [/^(\d+)h$/, "$1 小时"],
   ];
   const translate = (source) => {
     const key = source.trim();
@@ -273,9 +297,10 @@
     "Send to the model as it works (Enter)": "在模型工作时发送（Enter）",
     "The model works on this session elsewhere; send once it is done": "模型正在别处处理此会话，完成后再发送",
     "Search models, connections or sources": "搜索模型、连接或来源",
+    "Mark as unread": "标为未读",
     "Pin to the top": "置顶", "Search models": "搜索模型", "Models": "模型", "Favorites": "收藏",
-    "Recent": "最近使用", "All models": "全部模型", "Loading models…": "正在加载模型…",
-    "Other connections' models": "其他连接的模型",
+    "All models": "全部模型", "Loading models…": "正在加载模型…",
+    "All connections": "所有连接", "Manage connections": "管理连接", "Set by the model": "由模型决定",
     "This connection lists no models.": "该连接没有提供模型列表。",
     "Add a key or sign in under Settings → Models.": "请前往 设置 → 模型 添加密钥或登录。",
     "This service does not list its models. Type a model's name to use it.":
@@ -388,6 +413,11 @@
   });
   patterns.push(
     [/^(\d+) files? restored$/, "已恢复 $1 个文件"], [/^Reverted (\d+) files?$/, "已还原 $1 个文件"],
+    [/^Delete “(.+)”\?$/, "删除“$1”？"], [/^Restore “(.+)”\?$/, "恢复“$1”？"], [/^Revert “(.+)”\?$/, "还原“$1”？"],
+    [/^Reverted “(.+)”$/, "已还原“$1”"], [/^Deleted “(.+)”$/, "已删除“$1”"], [/^Restored “(.+)”$/, "已恢复“$1”"],
+    [/^(\d+) files? put back$/, "已找回 $1 个文件的改动"],
+    [/^The files could not be restored: Cannot restore (.+): a folder is in the way\. No files were changed\.$/,
+      "无法还原“$1”：此路径已有文件夹。未改动任何文件。"],
     [/^Model: (.+), for this new session$/, "模型：$1，用于这个新会话"],
     [/^Model: (.+), from your next message$/, "模型：$1，从下一条消息起生效"],
     [/^“(.+)” is done$/, "“$1”已完成"],
@@ -419,6 +449,14 @@
     "Apply progress updates to": "进度汇报应用于",
     "Brief updates before tools, at key findings and when work goes quiet. On by default.":
       "在调用工具前、有重要发现或持续未汇报时简短更新。默认开启。",
+    "Asked": "已提问", "Answered": "已回答", "Sent to the conversation": "已发送至对话",
+    "Skip": "跳过", "Waiting for your answer": "等待你的回答", "Something else…": "其他回答…",
+    "Questions for you": "待回答问题",
+    "Type your answer…": "输入你的回答…", "Send answer": "发送回答", "Send answers": "发送回答",
+    "Previous question": "上一题", "Go to next question": "下一题", "Next": "下一题", "Skip all": "全部跳过",
+    "Hide question": "收起问题", "Waiting for your answer.": "正在等待你的回答。",
+    "Still working. Answer when you can.": "任务仍在进行，随时可以回答。",
+    "Answer to continue from here.": "回答后将继续此任务。",
     "Next question": "下一问建议", "Enable next-question suggestions?": "开启下一问建议？",
     "Enable suggestions": "开启建议", "Next-question suggestions saved": "下一问建议设置已保存",
     "Apply next-question suggestions to": "下一问建议应用于", "Suggested next message": "下一条消息建议",
@@ -505,6 +543,7 @@
     [/^(.+) · The (.+) API$/, "$1 · $2 接口"],
     [/^The (.+) API, through your gateway$/, "$1 接口，经由你的网关"], [/^The (.+) API, at (.+)$/, "$1 接口，地址 $2"],
     [/^The (.+) API$/, "$1 接口"], [/^New conversation in (.+)$/, "在 $1 中新建会话"],
+    [/^Running: (\d+)$/, "运行中：$1"], [/^Needs review: (\d+)$/, "待查看：$1"],
     [/^(\d+) conversations? working$/, "$1 个会话正在运行"],
     [/^(\d+) conversations? finished since you last looked$/, "$1 个会话已完成，尚未查看"],
     // a picker group pick, with the connection's name and the model both captured
@@ -533,6 +572,8 @@
   function update() {
     scheduled = false;
     for (const root of document.querySelectorAll(roots)) {
+      // A closed drawer keeps its previews mounted. Opening it updates the header and schedules another pass.
+      if (root.id === "drawer" && root.hidden) continue;
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) {
         const node = walker.currentNode;

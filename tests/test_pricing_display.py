@@ -36,7 +36,7 @@ def test_requests_above_272k_input_use_the_long_context_rates(tmp_path):
 
 
 def test_a_flat_price_without_cache_write_bills_writes_as_plain_input(tmp_path):
-    """The Harbor adapter pins flat rates; cache writes then cost the input rate."""
+    """An explicit flat rate without a cache write price bills writes as ordinary input."""
     flat = {"input": 1e-5, "cached_input": 1e-6, "output": 5e-5}
     m = charge(tmp_path, "gpt-6-astra", usage(10_000, cached=6_000, written=3_000, out=100), pricing=flat)
     assert m["cost_usd"] == pytest.approx(4_000 * 1e-5 + 6_000 * 1e-6 + 100 * 5e-5)
@@ -105,3 +105,28 @@ def test_plan_sign_in_cost_is_labelled_as_api_equivalent(tmp_path):
     assert "≈$0.42 at API prices" in ui.status_text(agent)
     agent.meta["auth"] = "api_key"
     assert "· $0.42" in ui.status_text(agent) and "API prices" not in ui.status_text(agent)
+
+
+def test_copilot_credits_add_up_and_show_in_the_status_line(tmp_path):
+    mod = load_runtime(tmp_path / "s")
+    agent = mod.Agent(tmp_path / "s")
+    agent.cfg.update(model="gpt-6.2-sol")
+    agent.account({"usage": {**usage(1_000, out=10), "copilot_credits": 1.5, "copilot_credits_status": "complete"}})
+    agent.account({"usage": {**usage(1_000, out=10), "copilot_credits": 2.25}})
+    assert agent.meta["copilot_credits"] == pytest.approx(3.75) and "copilot_credits_status" not in agent.meta
+    assert "3.75 Copilot credits" in agent.status_line()
+    other = charge(tmp_path / "o", "gpt-6.1-sol", usage(100, out=1))
+    assert "copilot_credits" not in other                           # a call that is not Copilot's has none
+
+
+def test_the_claude_plan_s_first_and_latest_state_are_kept_and_shown(tmp_path):
+    mod = load_runtime(tmp_path / "s")
+    agent = mod.Agent(tmp_path / "s")
+    agent.cfg.update(model="claude-haiku-5-5")
+    first = {"windows": {"five_hour": {"used": 53.9}, "seven_day": {"used": 51}}}
+    later = {"windows": {"five_hour": {"used": 55.1}, "seven_day": {"used": 51.2}}}
+    agent.account({"usage": {**usage(1_000, out=10), "claude_plan": first}})
+    agent.account({"usage": {**usage(1_000, out=10), "claude_plan": later}})
+    assert agent.meta["claude_plan_first"] == first and agent.meta["claude_plan"] == later
+    assert "Claude plan 5h 55.1% · week 51.2%" in agent.status_line()
+    assert "claude_plan" not in charge(tmp_path / "o", "gpt-6.1-sol", usage(100, out=1))
