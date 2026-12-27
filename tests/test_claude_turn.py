@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shlex
 import signal
 import socket
 import subprocess
@@ -62,6 +63,9 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-" + secrets.token_hex(24))
     monkeypatch.setenv("FREEHAND_CLAUDE_CLI", str(tmp_path / "no-claude-here"))
     (tmp_path / "config").mkdir()             # the person's own Claude Code: nothing may read or write it
+
+
+PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 
 
 def new_agent(tmp_path, url="http://127.0.0.1:1", **config):
@@ -265,6 +269,46 @@ def test_the_request_is_the_anthropic_providers_own(isolated, tmp_path):
     assert ("response.output_text.delta", {"delta": "streamed"}) in seen
     assert agent.meta["model_calls"] == 2 and agent.meta["input_tokens"] == 14 and agent.meta["output_tokens"] == 6
     assert agent._last_wire is None           # nothing for a prompt-cache keep-alive to resend
+
+
+def picture(name):
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": name}}
+
+
+def shown(name):
+    return {"role": "user", "content": [{"type": "text", "text": f"The picture {name}."}, picture(name)]}
+
+
+def result(n, output="out", **more):
+    return {"type": "tool_result", "tool_use_id": f"t{n}", "content": output, **more}
+
+
+def edited(before, after):
+    return {"role": "user", "content": f"[harness] loaded your edited transcript.json ({before} -> {after} items).\n"
+                                       "[harness] turn 2"}
+
+
+def test_pictures_the_model_views_go_inside_the_tool_result():
+    asked = {"role": "assistant", "content": [tool_use("bash", 1, command="see")]}
+    results = {"role": "user", "content": [result(1), result(2)]}
+    sent = [asked, results, shown("a"), shown("b"), edited(4, 6)]
+    kept = copy.deepcopy(sent)
+    inside = [{"type": "text", "text": "out"}, *shown("a")["content"], *shown("b")["content"]]
+    expected = [asked, {"role": "user", "content": [result(1), result(2, inside)]}, edited(4, 6)]
+    assert claude_turn.viewed_in_results(sent) == expected and sent == kept       # the transcript is not changed
+    # The person's picture comes after the note, or before one that counts fewer messages: it stays theirs.
+    assert claude_turn.viewed_in_results([*sent, shown("mine")]) == [*expected, shown("mine")]
+    assert claude_turn.viewed_in_results([asked, results, shown("mine"), shown("a"), edited(4, 5)]) == [
+        asked, {"role": "user", "content": [result(1), result(2, inside[:3])]}, shown("mine"), edited(4, 5)]
+    for untouched in ([asked, results, shown("mine")], [shown("mine"), edited(4, 5)],
+                      [asked, results, shown("a"), edited(6, 4)]):
+        assert claude_turn.viewed_in_results(untouched) == untouched
+    # An error result holds text only, and an empty output leaves no empty text block, which the API refuses.
+    failed = {"role": "user", "content": [result(1, ""), result(2, is_error=True)]}
+    assert claude_turn.viewed_in_results([asked, failed, shown("a"), edited(4, 5)])[1]["content"] == [
+        result(1, shown("a")["content"]), result(2, is_error=True)]
+    only = [asked, {"role": "user", "content": [result(1, is_error=True)]}, shown("a"), edited(4, 5)]
+    assert claude_turn.viewed_in_results(only) == only
 
 
 @pytest.mark.parametrize("setting,value", [("request_extra", {"temperature": 0}), ("parallel_tool_calls", False),
@@ -2467,6 +2511,26 @@ def test_a_long_conversation_is_sent_whole_and_each_request_extends_the_last(run
     assert [b["id"] for b in last if b["type"] == "tool_use"] == [f"toolu_bash_{n}" for n in range(2 * turns)]
     assert [b["tool_use_id"] for b in last if b["type"] == "tool_result"] == [f"toolu_bash_{n}"
                                                                               for n in range(2 * turns)]
+    nothing_left_behind()
+
+
+def test_requests_extend_one_another_after_the_model_views_pictures(run):
+    add = ("import base64, json, os, sys; p = os.environ['FREEHAND_SESSION'] + '/transcript.json'; "
+           "d = json.load(open(p)); "
+           "d['items'] += [{'role': 'user', 'content': [{'type': 'text', 'text': 'Picture %d.' % n}, {'type': 'image', "
+           "'source': {'type': 'base64', 'media_type': 'image/png', 'data': sys.argv[1]}}]} for n in range(8)]; "
+           "json.dump(d, open(p, 'w'))")
+    look = shlex.join([sys.executable, "-c", add, PIXEL])
+    one = run([[bash(1, look)], [bash(2, look)], [bash(3, "echo on")], [text("Seen.")]], model="claude-opus-5-5")
+    assert one.agent.submit("Look at the pictures.") == ("replied", "Seen.")
+    assert len(one.requests) == 4
+    extends(one.requests)                       # so what one request cached, the next one reads
+    blocks = [[b for m in r["messages"] for b in m["content"]] for r in one.requests]
+    assert all(len(b) - len(a) < 20 for a, b in zip(blocks, blocks[1:]))         # within the API's reach
+    assert "[Image: source" not in json.dumps(one.requests)
+    inside = [b for block in blocks[-1] if block["type"] == "tool_result" and isinstance(block["content"], list)
+              for b in block["content"] if b["type"] == "image"]
+    assert [b["source"]["data"] for b in inside] == [PIXEL] * 16
     nothing_left_behind()
 
 

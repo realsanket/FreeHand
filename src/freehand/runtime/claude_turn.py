@@ -571,6 +571,61 @@ def results_last(messages: list[dict[str, Any]]) -> bool:
             and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content))
 
 
+# The note Freehand adds right after the items of an edited transcript (agent.load_transcript_if_edited).
+EDITED = re.compile(r"^\[harness\] loaded your edited transcript\.json \((\d+) -> (\d+) items", re.M)
+
+
+def viewed_in_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """*messages* with the pictures the model put into its transcript inside the tool result they came with.
+
+    After a last turn with loose pictures Claude Code adds a line of its own for each ("[Image: source: ...]", under a
+    new path every call), puts its one cache mark after them, and leaves them out of the next request. What was cached
+    is then never read again, and a few such pictures put the entry before it out of the API's reach (20 blocks), so
+    the whole conversation is written again at the cache-write price. Pictures in a tool result get no such line.
+
+    Only messages that the edit appended are moved: the note after them says how many there are. A picture the person
+    sends comes after that note and stays theirs. An error result may hold text only, so it is passed over."""
+    out: list[dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content")
+        said = content if isinstance(content, str) else "\n".join(
+            str(b.get("text")) for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
+        note = EDITED.search(said) if message.get("role") != "assistant" else None
+        start = len(out)
+        while note and len(out) - start < int(note[2]) - int(note[1]) and start and shows_picture(out[start - 1]):
+            start -= 1
+        if start < len(out):
+            put_in_result(out, start)
+        out.append(message)
+    return out
+
+
+def shows_picture(message: dict[str, Any]) -> bool:
+    """Whether a user message holds pictures, with or without text, and nothing else."""
+    content = message.get("content")
+    kinds = {b.get("type") if isinstance(b, dict) else None for b in content} if isinstance(content, list) else set()
+    return message.get("role") == "user" and "image" in kinds and kinds <= {"image", "text"}
+
+
+def put_in_result(out: list[dict[str, Any]], start: int) -> None:
+    """Move the blocks of the messages from *start* on into the last tool result of the same turn that can hold them;
+    without one they stay. The transcript's own messages are not changed."""
+    for i in range(start - 1, -1, -1):
+        content = out[i].get("content")
+        if out[i].get("role") == "assistant":
+            return
+        for j in range(len(content) - 1 if isinstance(content, list) else -1, -1, -1):
+            block = content[j]
+            if not isinstance(block, dict) or block.get("type") != "tool_result" or block.get("is_error"):
+                continue
+            held = block.get("content")
+            held = ([{"type": "text", "text": held}] if held else []) if isinstance(held, str) else list(held or [])
+            held += [b for message in out[start:] for b in message["content"]]
+            out[i] = dict(out[i], content=content[:j] + [dict(block, content=held)] + content[j + 1:])
+            del out[start:]
+            return
+
+
 def plan_snapshot(plan: Any) -> dict[str, Any] | None:
     """How full the Claude plan's windows are, as Claude Code said with a reply on its own sign-in: the five-hour window
     and the week (percent used and when each resets), each limit it keeps for one model (by the name it shows), and
@@ -622,7 +677,8 @@ class ClaudeTurn(providers.Anthropic):
                                             "used with the claude-agent provider: " + ", ".join(unsupported) + ".")
         # Claude Code takes no mid-conversation system message from a transcript; such a note goes as user text, as
         # it does for every model that takes none.
-        messages = [dict(m, role="user") if m.get("role") == "system" else m for m in params["messages"]]
+        messages = viewed_in_results([dict(m, role="user") if m.get("role") == "system" else m
+                                      for m in params["messages"]])
         if results_last(messages):
             raise providers.HTTPStatusError(400, RESULTS_LAST)
         return {"model": params["model"], "system": params["system"], "messages": messages,

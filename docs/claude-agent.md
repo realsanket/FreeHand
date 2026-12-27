@@ -80,6 +80,7 @@ one command: `uv run --with-editable ../claude-agent-sdk-python freehand --provi
 | --- | --- |
 | Loop, turn limit, retries | Freehand's. One model request for each of Freehand's model calls; Claude Code is told to retry nothing |
 | Transcript | Freehand's `transcript.json`, edits included. For the length of one call the conversation is a session file in the configuration directory Claude Code is given; it is removed when the call ends, however it ends |
+| Pictures the model views | The transcript keeps them as the model added them. In the request they are inside the tool result they came with, unchanged and in order, because of [the prompt cache](#the-prompt-cache). A picture the person sends stays in the person's message |
 | Tools | Freehand's declarations and Freehand's execution, with its hooks. Claude Code has no tool of its own and runs none |
 | System prompt | Freehand's, unchanged, as the third system block. Claude Code puts two blocks of its own before it: an attribution line and `You are a Claude agent, built on Anthropic's Claude Agent SDK.` |
 | Tool names | Freehand's own: the model is offered `bash`, with Freehand's description and schema |
@@ -473,6 +474,14 @@ So they last as long as the adapter does. They survive a stopped reply. They do 
 Freehand: the first call afterwards has Claude Code say them again, at the end of the conversation as it then
 is, and the requests after it keep them there. That is one rewrite of the cache from that point, once per
 restart; a test holds the positions.
+
+Pictures broke the prefix in another way, on Claude Code 2.1.358. After a last turn with loose pictures it adds a
+line for each (`[Image: source: <session folder>/images/1.jpg]`), puts its one cache mark after them, and leaves them
+out of the next request, so what was cached there is never read. The API looks for an earlier entry only 20 blocks
+back, and a viewed picture was three blocks, so a call with several pictures had the whole conversation written
+again. Freehand therefore puts the pictures the model views inside the tool result they came with: there Claude Code
+adds nothing, and the request grows by a few blocks however many pictures there are. A picture the person sends is
+left as it is, which can cost one rewrite of what came with it.
 
 ### The plan's limits and extra usage
 
